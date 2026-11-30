@@ -5467,7 +5467,8 @@ function aiRunFinish(runId, { status = 'done', stopReason = null, error = null, 
 // ---- escalation blocks (chunk 7) ------------------------------------------
 // Urgency decides WHERE it shows up, not how it is stored: 'alert' wakes Pierre at his desk
 // (CAPTCHA, account wall, password, a lapsed login), 'queue' waits on the person's own page.
-const BLOCK_ALERT_KINDS = new Set(['captcha', 'account', 'password', 'auth_lapsed', 'payment']);
+// code_ready: an emailed code is filled in and the form waits for Pierre's tap (ai/email-code.js).
+const BLOCK_ALERT_KINDS = new Set(['captcha', 'account', 'password', 'auth_lapsed', 'payment', 'code_ready']);
 
 // `urgency` may be forced by the caller for the one case the kind cannot express: a sign-in that
 // has lapsed on a provider ANOTHER provider is covering for. It is worth telling Pierre about, and
@@ -5522,6 +5523,14 @@ function aiBlockResolve(id, answer, { learn = true } = {}) {
 
 function aiBlockDismiss(id) {
   const changed = run("UPDATE ai_blocks SET status = 'dismissed', resolved_at = ? WHERE id = ?", [now(), id])?.changes ?? 0;
+  return changed ? aiBlockGet(id) : null;
+}
+
+// Pierre's tap on a "code ready" block. Only that kind, and only while it is still open: a tap that
+// lands after the hold expired must not click Submit on a form that is no longer there.
+function aiBlockApprove(id) {
+  const changed = run(`UPDATE ai_blocks SET status = 'approved', answer = 'tapped', resolved_at = ?
+                        WHERE id = ? AND kind = 'code_ready' AND status = 'open'`, [now(), id])?.changes ?? 0;
   return changed ? aiBlockGet(id) : null;
 }
 
@@ -5802,6 +5811,11 @@ function rowToEmail(r) {
 // Insert or update a synced email (dedup by account+uid). A user override
 // (manual/dismissed) is never clobbered by a later re-sync.
 function emailUpsert(e) {
+  // An emailed application code never sits in the email table: keep the message, drop the code.
+  try {
+    const red = require('./ai/email-code').redactCodeMail(e);
+    if (red) e = { ...e, ...red };
+  } catch { /* redaction is best effort; never break a sync */ }
   const existing = get('SELECT * FROM emails WHERE account_id = ? AND uid = ?', [e.accountId, e.uid]);
   if (existing) {
     const pinned = existing.match_source === 'manual' || existing.match_source === 'dismissed' ? 1 : 0;
@@ -6685,7 +6699,7 @@ module.exports = {
   expireWalledTasks, retireUnanswerableParks,
   aiLog, aiLogList, aiUsage,
   aiRunCreate, aiStepAppend, aiRunFinish, aiRunLinkJob, aiRunsBackfillJobLinks, aiRunGet, aiRunSteps, aiRunList,
-  aiBlockCreate, aiBlockList, aiBlockGet, aiBlockResolve, aiBlockDismiss, aiBlockCounts,
+  aiBlockCreate, aiBlockList, aiBlockGet, aiBlockResolve, aiBlockDismiss, aiBlockApprove, aiBlockCounts,
   exportAll, importAll, bulkImportApplications, wipeAllData,
   emailUpsert, emailsForJob, emailSuggestionsForJob, setEmailMatch, listEmails, emailStats, emailCursor, setEmailCursor, jobsForMatching, findJobByThread, gmailStatusFromCategory, reprocessEmails, elevateJobFromEmail, findJobByUrl,
   recordOutcome, creditOutcomeForEmail, emailsNeedingConfirm, confirmEmailLink, outcomesForJob,

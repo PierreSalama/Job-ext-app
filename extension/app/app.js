@@ -4511,7 +4511,7 @@ function aiStepRow(s) {
 const AI_BLOCK_LABEL = {
   needs_answer: 'Question', captcha: 'Human check', account: 'Account needed',
   password: 'Password needed', payment: 'Payment', awaiting_submit: 'Ready to submit',
-  auth_lapsed: 'Sign-in expired', other: 'Needs you',
+  auth_lapsed: 'Sign-in expired', other: 'Needs you', code_ready: 'Code ready', code_timeout: 'Code expired',
 };
 
 function aiBlockCard(b) {
@@ -4527,11 +4527,13 @@ function aiBlockCard(b) {
     ${b.detail ? `<div class="ai-block-detail muted">${esc(b.detail)}</div>` : ''}
     ${b.url ? `<div class="ai-block-detail"><a href="${esc(b.url)}" target="_blank" rel="noopener">open the posting</a></div>` : ''}
     <div class="ai-block-actions">
-      ${answerable
+      ${b.kind === 'code_ready' && b.status === 'open'
+        ? '<button class="btn small primary" data-blockapprove>Submit</button><button class="btn small" data-blockdismiss>Skip</button>'
+        : `${answerable
         ? '<input class="input" data-blockanswer placeholder="Your answer — it is remembered for next time" />'
         : '<span class="muted ai-block-note">Do this on the machine, then mark it done.</span>'}
       <button class="btn small primary" data-blockresolve>${answerable ? 'Save answer' : 'Mark done'}</button>
-      <button class="btn small" data-blockdismiss>Skip</button>
+      <button class="btn small" data-blockdismiss>Skip</button>`}
     </div>
   </div>`;
 }
@@ -4805,7 +4807,13 @@ route('/ai-apply', async () => {
         toast(field ? 'Saved — the agent will reuse this' : 'Marked done', 'ok');
         navigate();
       } catch (err) { errToast(err); }
-    } else if (e.target.closest('[data-blockdismiss]')) {
+    } else if (e.target.closest('[data-blockapprove]')) {
+      try {
+        await api(`/ai-apply/blocks/${encodeURIComponent(id)}/approve`, { method: 'POST', body: {} });
+        toast('Submitting - the agent is clicking Submit now', 'ok');
+        navigate();
+      } catch (err) { errToast(err); }
+        } else if (e.target.closest('[data-blockdismiss]')) {
       try { await api(`/ai-apply/blocks/${encodeURIComponent(id)}/dismiss`, { method: 'POST', body: {} }); navigate(); }
       catch (err) { errToast(err); }
     }

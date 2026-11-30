@@ -319,6 +319,34 @@ async function parseMessage(msg) {
   };
 }
 
+// ---------- recent mail, for an emailed application code (ai/email-code.js) ----------
+// Opened with EXAMINE (readOnly), so nothing is marked seen, moved or flagged. Used only while an
+// application form is held open waiting for a code.
+async function recentMessages(a, { sinceMs, max = 10 } = {}) {
+  if (!a || !a.password) throw new Error('mailbox not connected (no app password)');
+  const client = clientFor(a);
+  try {
+    await client.connect();
+    await client.mailboxOpen('INBOX', { readOnly: true });
+    const since = new Date(Number(sinceMs || Date.now() - 600000));
+    let uids = (await client.search({ since }, { uid: true })) || [];
+    uids = uids.slice(-Math.max(1, Math.min(25, max)));
+    const out = [];
+    for (const uid of uids) {
+      const msg = await client.fetchOne(uid, { uid: true, envelope: true, internalDate: true, source: true }, { uid: true });
+      if (!msg) continue;
+      const p = await parseMessage(msg);
+      const at = msg.internalDate ? new Date(msg.internalDate) : new Date(p.sentAt);
+      out.push({ from: p.from, subject: p.subject, body: p.body, date: at.toISOString() });
+    }
+    await client.logout();
+    return out;
+  } catch (e) {
+    try { await client.logout(); } catch {}
+    throw new Error(humanizeImapError(e));
+  }
+}
+
 // ---------- sync one account (incremental + resumable by IMAP UID) ----------
 async function syncAccount(a, { firstRunMax = 150, perRunMax = 400 } = {}) {
   const res = { account: a.id, email: a.email, fetched: 0, created: 0, matched: 0, suggested: 0, error: null };
@@ -484,6 +512,7 @@ async function syncAll({ accountId, disambiguate = true } = {}) {
 }
 
 module.exports = {
+  recentMessages,
   PRESETS, presetsPublic, listAccounts, publicAccount, getAccount, addAccount, removeAccount, setEnabled,
   testConnection, syncAccount, syncAll, classify, classifyEmailReward, matchEmailToJob, companyHints, senderDomain,
   aiPickJob, aiDisambiguateSuggested, reprocessStored, associate, ensureJobForConfirmation, isSyncing: () => syncing,

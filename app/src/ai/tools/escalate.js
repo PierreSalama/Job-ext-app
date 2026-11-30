@@ -24,6 +24,7 @@
 // ============================================================================
 
 const db = require('../../db');
+const emailCode = require('../email-code');
 
 let log = { info() {}, warn() {}, error() {} };
 try { log = require('../../logger').scope('ai:tools:escalate'); } catch { /* usable outside the app */ }
@@ -118,6 +119,17 @@ function makeEscalateTools(opts = {}) {
     page = () => null,          // the live CDP page, when a browser toolset is attached
     onBlock = () => {},         // notified so the server can push an alert
     context = () => ({}),       // { company, title, url } the agent is working on
+    // Emailed-code hold (wait_for_email_code). Sources are read-only mailbox readers; see
+    // ai/email-code.js. deadline() is the run's own wall-clock end, so the hold never outlives it.
+    mailSources = () => [],
+    isAborted = () => false,
+    deadline = () => Infinity,
+    holdMs = 15 * 60e3,
+    mailPollMs = 15000,
+    tapPollMs = 3000,
+    notify = () => {},
+    clock = Date.now,
+    sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
   } = opts;
 
   const raise = (kind, question, detail) => {
@@ -274,7 +286,135 @@ function makeEscalateTools(opts = {}) {
     catch (e) { log.warn(`empty-field probe failed: ${e.message}`); return []; }
   }
 
+  // ---------------------------------------------------------------------------
+  // An emailed code, held for Pierre's tap (Pierre, 30 Nov 2026).
+  //
+  // The page must really be asking for an emailed code, in exactly ONE visible field that is not a
+  // password, zip, phone or promo box. The field is tagged so the code can be written straight into
+  // it later without the model ever seeing the value. Submit is clicked only after Pierre taps.
+  // ---------------------------------------------------------------------------
+  const CODE_PROMPT_PROBE = `(() => {
+    const txt = String((document.body && document.body.innerText) || '');
+    const prompt = /security code|verification code|confirmation code|enter the code|code (?:was|has been) sent|sent (?:you )?a code|emailed (?:you )?a code/i.test(txt);
+    document.querySelectorAll('[data-jat-code]').forEach((e) => e.removeAttribute('data-jat-code'));
+    for (const el of document.querySelectorAll('input[type=password]')) {
+      const r = el.getBoundingClientRect();
+      if (r.width && r.height) return { ok: false, why: 'password' };
+    }
+    const cands = [];
+    for (const el of document.querySelectorAll('input:not([type=hidden]):not([type=file]):not([type=radio]):not([type=checkbox]):not([type=submit]):not([type=button])')) {
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height || el.disabled || el.readOnly) continue;
+      const lab = [el.getAttribute('aria-label'), el.labels && el.labels[0] && el.labels[0].textContent,
+        el.getAttribute('placeholder'), el.name, el.id, el.getAttribute('autocomplete')].filter(Boolean).join(' ');
+      if (/code|otp|passcode/i.test(lab) && !/zip|postal|promo|coupon|referral|country|area|phone|discount/i.test(lab)) cands.push(el);
+    }
+    if (!prompt) return { ok: false, why: 'no-prompt' };
+    if (cands.length !== 1) return { ok: false, why: cands.length ? 'several' : 'no-field' };
+    cands[0].setAttribute('data-jat-code', '1');
+    return { ok: true };
+  })()`;
+  const SET_CODE = `((c) => {
+    const el = document.querySelector('[data-jat-code]');
+    if (!el) return false;
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    set.call(el, c);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return el.value === c;
+  })`;
+
+  async function clickSubmit(p) {
+    await p.readTree();
+    const hit = ['submit', 'verify', 'confirm', 'apply'].map((q) => (p.find(q) || [])[0]).find(Boolean);
+    if (!hit) return null;
+    await p.click(hit.ref);
+    return hit.name || 'submit';
+  }
+
+  async function waitForEmailCode({ company, title }) {
+    const p = page();
+    if (!p) return 'NOT AVAILABLE: no browser page is attached.';
+    const wrong = await notOnPage(company, null);
+    if (wrong) return `NOT HELD. The ${wrong} does not appear on this page. Use the employer name exactly as the posting writes it.`;
+    let probe;
+    try { probe = await p.evaluate(CODE_PROMPT_PROBE); } catch (e) { probe = { ok: false, why: e.message }; }
+    if (!probe || !probe.ok) {
+      const why = {
+        password: 'the page wants a PASSWORD, which is never typed (ask_human kind "password")',
+        'no-prompt': 'this page is not asking for an emailed code',
+        several: 'there are several code-like boxes, so the right one cannot be told apart',
+        'no-field': 'there is no visible box to type a code into',
+      }[probe && probe.why] || 'the page could not be read';
+      return `NOT HELD: ${why}. If a person must act, use ask_human; otherwise carry on.`;
+    }
+    const started = clock();
+    const end = Math.min(started + holdMs, (deadline() || Infinity) - 60e3);
+    if (end - started < 60e3) {
+      return 'NOT HELD: this run has under two minutes left. Use ask_human kind "other" so Pierre can enter the code himself.';
+    }
+    const url = (context() || {}).url || '';
+    const mins = Math.round((end - started) / 60e3);
+    log.info(`holding ${company} for an emailed code, up to ${mins} min`);
+
+    const timeout = (why) => {
+      const b = raise('code_timeout', `Emailed code for ${company}: ${why}. Re-queued.`,
+        'JAT held the form open waiting for the emailed code and the tap on Submit. The job goes back in the queue.');
+      return `NOT SUBMITTED: ${why}. Block ${b.id} re-queues this job. Do NOT type a code yourself and do NOT retry submit. Move on.`;
+    };
+
+    const sources = mailSources() || [];
+    if (!sources.length) return timeout('no mailbox is connected to read it from (reconnect Gmail, or add the mail app password)');
+    const hit = await emailCode.waitForCode({
+      company, url, sinceMs: started - 10 * 60e3, deadlineMs: end, sources,
+      pollMs: mailPollMs, now: clock, sleep, isAborted,
+      onSourceError: (e) => log.warn(`mailbox read failed: ${e.message}`),
+    });
+    if (!hit) return timeout(isAborted() ? 'the run was stopped' : `no matching code arrived within ${mins} min`);
+
+    let filled = false;
+    try {
+      filled = await p.evaluate(`${SET_CODE}(${JSON.stringify(hit.code)})`);
+    } catch (e) { log.warn(`could not write the code: ${e.message}`); }
+    hit.code = null;                                 // never kept past this point
+    if (!filled) return timeout('the code box would not take the code');
+
+    const left = Math.max(1, Math.round((end - clock()) / 60e3));
+    const b = raise('code_ready', `Code ready for ${company}${title ? ` - ${title}` : ''}. Tap Submit to send it.`,
+      `The security code from your email (from ${hit.from || 'the ATS'}) is filled in. Nothing is sent until you tap Submit. Expires in ${left} min.`);
+    try { await notify(b); } catch (e) { log.warn(`code-ready notify failed: ${e.message}`); }
+
+    let tapped = false;
+    while (clock() < end && !isAborted()) {
+      const cur = db.aiBlockGet(b.id);
+      if (cur && cur.status === 'approved') { tapped = true; break; }
+      if (!cur || cur.status !== 'open') break;        // skipped by Pierre
+      await sleep(tapPollMs);
+    }
+    if (!tapped) {
+      try { db.aiBlockDismiss(b.id); } catch { /* already closed */ }
+      try { await p.evaluate(`${SET_CODE}('')`); } catch { /* page gone */ }
+      return timeout('Submit was not tapped in time');
+    }
+    const clicked = await clickSubmit(p).catch((e) => { log.warn(`submit click failed: ${e.message}`); return null; });
+    if (!clicked) {
+      return 'Pierre tapped Submit but no submit button was found. read_page, and if it is not there use ask_human kind "other".';
+    }
+    return `Pierre tapped Submit and "${clicked}" was clicked. Now read the page and CONFIRM it actually submitted before logging anything.`;
+  }
+
   const tools = [
+    {
+      name: 'wait_for_email_code',
+      description: 'Use ONLY when, after you pressed submit, the application form says a security or '
+        + 'verification code was EMAILED to the candidate and shows one box for it. JAT reads his '
+        + 'inbox read-only, puts the code in the box itself (you never see it), and waits for Pierre '
+        + 'to tap Submit. Never for a sign-in, account or password prompt. REQUIRES the company name '
+        + 'as the posting writes it.',
+      args: ['company', 'title'],
+      guard: ({ company }) => (company ? null : 'refused: which employer is this code for?'),
+      run: ({ company, title }) => waitForEmailCode({ company: String(company), title: title ? String(title) : '' }),
+    },
     {
       name: 'ask_human',
       // The valid kinds are listed HERE, in the description the model actually reads. Without them

@@ -2697,6 +2697,14 @@ async function handle(req, res, parsed) {
       return sendJson(res, 400, { ok: false, error: e.message });
     }
   }
+  // Pierre's tap on "Code ready - tap Submit". Only an open code_ready block can be approved; the
+  // waiting agent sees the status change and clicks Submit. A late tap returns 409, nothing clicks.
+  if (req.method === 'POST' && (jm = m(/^\/ai-apply\/blocks\/([^/]+)\/approve$/))) {
+    const b = db.aiBlockApprove(jm[1]);
+    if (!b) return sendJson(res, 409, { ok: false, error: 'not an open code-ready block (it may have expired)' });
+    broadcast('ai-apply.block', { block: b });
+    return sendJson(res, 200, { ok: true, block: b });
+  }
   if (req.method === 'POST' && (jm = m(/^\/ai-apply\/blocks\/([^/]+)\/dismiss$/))) {
     const b = db.aiBlockDismiss(jm[1]);
     if (!b) return sendJson(res, 404, { ok: false, error: 'no such block' });

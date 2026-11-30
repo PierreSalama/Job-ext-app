@@ -491,6 +491,40 @@ async function syncNow() {
   }
 }
 
+// ---------- recent mail, for an emailed application code (ai/email-code.js) ----------
+// READ-ONLY like everything here (gmail.readonly scope). Used only while an application form is
+// held open waiting for a code; the caller filters to the employer in flight and never logs bodies.
+// Does not depend on the sync toggle: the connection itself is Pierre's consent to read.
+async function recentMessages({ sinceMs, max = 10 } = {}) {
+  const token = await accessToken();
+  if (!token) throw new Error('Gmail is not connected - reconnect it in Settings');
+  const after = Math.floor(Number(sinceMs || Date.now() - 600000) / 1000);
+  const q = encodeURIComponent(`after:${after} (code OR passcode)`);
+  const list = await gmailGet(`/messages?q=${q}&maxResults=${Math.max(1, Math.min(25, max))}`, token);
+  const out = [];
+  for (const { id } of list.messages || []) {
+    const m = await gmailGet(`/messages/${encodeURIComponent(id)}?format=full`, token);
+    out.push({
+      from: header(m, 'From'), subject: header(m, 'Subject'),
+      body: bodyText(m.payload).slice(0, 20000),
+      date: new Date(Number(m.internalDate) || Date.now()).toISOString(),
+    });
+  }
+  return out;
+}
+
+// Connected AND usable. A revoked refresh token (invalid_grant: live on Pierre's node since 16 Oct
+// 2026) sets needsAuth; until he reconnects, report not-connected so a held form fails fast with
+// "reconnect Gmail" instead of waiting 15 minutes on a reader that can never answer. A reconnect
+// writes fresh tokens, whose expiry is later than that failure, which counts as usable again.
+function connected() {
+  const t = tokens();
+  if (!t || !t.refresh_token) return false;
+  const h = health();
+  if (!h.needsAuth) return true;
+  return Number(t.expires_at || 0) > Date.parse(h.lastFailureAt || 0);
+}
+
 function status() {
   const s = db.getSettings().gmail;
   const h = health();
@@ -525,4 +559,4 @@ function staleness(h = health(), s = db.getSettings().gmail) {
 // SYNC_STALE_MS is exported for the tests only. The wedged-sync suite used to hardcode its own
 // copy of 15 minutes, so widening the real constant would have released a wedge hours late with
 // every test still green.
-module.exports = { startAuth, syncNow, status, health, staleness, markNotified, STALE_AFTER_HOURS, SYNC_STALE_MS };
+module.exports = { recentMessages, connected, startAuth, syncNow, status, health, staleness, markNotified, STALE_AFTER_HOURS, SYNC_STALE_MS };

@@ -157,9 +157,50 @@ const APPLY_RULES = [
   '  is correct, by that exact name. If the form also has a separate Country field, fill that too.',
   '- "Why do you want to work here" is WRITING, not a fact. Answer it yourself from the posting',
   '  and his real history. Escalate only questions asking for a FACT you have no source for.',
+  '- If, after submit, the form says a security or verification code was EMAILED to the candidate,',
+  '  call wait_for_email_code with the company. Never type a code yourself and never use it for a',
+  '  sign-in, an account or a password.',
   '- Leave voluntary diversity questions blank. Never solve a human check, make an account, or type',
   '  a password. Raise those for the human and move on to a different application.',
 ].join('\n');
+
+// ---------------------------------------------------------------------------
+// EMAILED APPLICATION CODES (Pierre, 30 Nov 2026).
+//
+// The mailboxes this machine is already connected to, as read-only readers for
+// wait_for_email_code: the Gmail link (gmail.readonly) and any enabled IMAP account (opened with
+// EXAMINE). Each instance is one person, so these are that person's own inboxes.
+// ---------------------------------------------------------------------------
+function codeSources() {
+  const out = [];
+  try {
+    const gmail = require('../gmail');
+    if (gmail.connected()) out.push(({ sinceMs }) => gmail.recentMessages({ sinceMs }));
+  } catch (e) { log.warn(`gmail reader unavailable: ${e.message}`); }
+  try {
+    const email = require('../email');
+    for (const a of email.listAccounts() || []) {
+      if (a && a.enabled !== false && a.password) out.push(({ sinceMs }) => email.recentMessages(a, { sinceMs }));
+    }
+  } catch (e) { log.warn(`imap reader unavailable: ${e.message}`); }
+  return out;
+}
+
+// The phone ping. Desktop alerts already come from the alert watcher (code_ready is an alert
+// kind). A phone needs a relay, so if autoApply.codeNotifyUrl is set, the block is POSTed there.
+// The payload carries the employer and the block id, never a code.
+async function notifyCodeReady(b) {
+  let url = '';
+  try { url = String((db.getSettings().autoApply || {}).codeNotifyUrl || ''); } catch { /* unset */ }
+  if (!/^https?:\/\//.test(url)) return false;
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ title: 'Code ready - tap Submit', body: b.question, blockId: b.id, company: b.company || null }),
+    signal: AbortSignal.timeout(10000),
+  });
+  return r.ok;
+}
 
 // Starts a run and returns as soon as it HAS an id — the caller must not wait for the agent to
 // finish, which can take many minutes. Progress arrives over SSE.
@@ -215,6 +256,12 @@ async function start({
           // So a block records WHICH posting stopped the agent, not just what it wanted.
           context: () => ({ url: belt ? belt.lastUrl() : '' }),
           onBlock: (b) => emit('ai-apply.block', { profileId: key, block: b }),
+          // Emailed application codes: read-only mailbox readers, the run's own stop flag and
+          // wall-clock end (so the 15-minute hold never outlives the run), and the phone ping.
+          mailSources: codeSources,
+          isAborted: () => !!(rec && rec.signal.aborted),
+          deadline: () => (rec ? Date.parse(rec.startedAt) + ((limitsForRun && limitsForRun.maxWallMs) || 30 * 60e3) : Infinity),
+          notify: notifyCodeReady,
         }).tools,
       ];
 
