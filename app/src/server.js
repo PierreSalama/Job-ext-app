@@ -2697,13 +2697,35 @@ async function handle(req, res, parsed) {
       return sendJson(res, 400, { ok: false, error: e.message });
     }
   }
-  // Pierre's tap on "Code ready - tap Submit". Only an open code_ready block can be approved; the
-  // waiting agent sees the status change and clicks Submit. A late tap returns 409, nothing clicks.
+  // ---- pending confirmations for emailed codes (Nexus Pulse's final click) ----
+  // Loopback only, like every route here, and behind the same token. Nexus Pulse reaches it through
+  // the server agent, which adds its own token and a LAN/Tailscale address check.
+  if (req.method === 'GET' && pathname === '/ai-apply/code-holds') {
+    return sendJson(res, 200, {
+      ok: true,
+      items: db.codeHoldList({
+        view: parsed.searchParams.get('view') || 'recent',
+        profileId: parsed.searchParams.get('profileId') || null,
+        limit: Number(parsed.searchParams.get('limit')) || 100,
+      }),
+    });
+  }
+  if (req.method === 'POST' && pathname === '/ai-apply/code-holds/confirm') {
+    const body = await readJson(req).catch(() => ({}));
+    const ids = Array.isArray(body.ids) ? body.ids.filter((x) => typeof x === 'string') : [];
+    if (!body.all && !ids.length) return sendJson(res, 400, { ok: false, error: 'ids or all is required' });
+    const results = db.codeHoldClaim({ ids, all: body.all === true, by: typeof body.by === 'string' ? body.by : 'pulse' });
+    broadcast('ai-apply.code-hold', { results });
+    return sendJson(res, 200, { ok: true, results });
+  }
+  // The Submit button on a "Code ready" card in the app does the same claim as a Pulse click.
   if (req.method === 'POST' && (jm = m(/^\/ai-apply\/blocks\/([^/]+)\/approve$/))) {
-    const b = db.aiBlockApprove(jm[1]);
-    if (!b) return sendJson(res, 409, { ok: false, error: 'not an open code-ready block (it may have expired)' });
-    broadcast('ai-apply.block', { block: b });
-    return sendJson(res, 200, { ok: true, block: b });
+    const hold = db.codeHoldByBlock(jm[1]);
+    if (!hold) return sendJson(res, 404, { ok: false, error: 'no held form for this block' });
+    const [r] = db.codeHoldClaim({ ids: [hold.id], by: 'app' });
+    if (!r.claimed) return sendJson(res, 409, { ok: false, error: `the held form is ${r.state}`, result: r });
+    broadcast('ai-apply.code-hold', { results: [r] });
+    return sendJson(res, 200, { ok: true, result: r });
   }
   if (req.method === 'POST' && (jm = m(/^\/ai-apply\/blocks\/([^/]+)\/dismiss$/))) {
     const b = db.aiBlockDismiss(jm[1]);

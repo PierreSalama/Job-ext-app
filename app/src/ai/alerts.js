@@ -34,7 +34,7 @@ const ACTION = {
   auth_lapsed: 'Run `claude auth login` on that machine.',
   payment: 'This one wants money. Look before doing anything.',
   awaiting_submit: 'The form is filled and waiting for you to press Submit.',
-  code_ready: 'The emailed code is filled in. Tap Submit on the AI Apply page to send it.',
+  code_ready: 'The emailed code is filled in. Click Pierre in Nexus Pulse (or Submit on the AI Apply page) to send it.',
 };
 
 function describe(block, nodeName) {
@@ -42,7 +42,7 @@ function describe(block, nodeName) {
   const where = [block.company, block.title].filter(Boolean).join(' — ');
   const title = `${block.kind === 'captcha' ? 'Human check' : block.kind === 'account' ? 'Account needed'
     : block.kind === 'password' ? 'Password needed' : block.kind === 'auth_lapsed' ? 'Sign-in expired'
-      : block.kind === 'code_ready' ? 'Code ready - tap Submit'
+      : block.kind === 'code_ready' ? 'Code ready - click to submit'
       : 'AI Apply needs you'} — ${nodeName}`;
   const body = [
     who ? `${who}` : null,

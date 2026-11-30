@@ -906,6 +906,38 @@ const MIGRATIONS = [
     exec('CREATE INDEX IF NOT EXISTS idx_ailog_job ON ai_log(job_id, ts DESC);');
   },
 
+
+  // PENDING CONFIRMATIONS FOR EMAILED APPLICATION CODES (Pierre, 30 Nov 2026).
+  //
+  // A held form with a pre-filled emailed code, waiting for Pierre's click in Nexus Pulse. One row
+  // per hold, moving pending -> submitting -> submitted | failed, or pending -> expired, exactly
+  // once: every transition is a conditional UPDATE on the current state, so a double click, or
+  // click-all racing a single click, claims a row once. The row doubles as the trial log he asked
+  // for: when the code arrived, when he clicked, how it ended. A code value is never stored.
+  () => {
+    exec(`CREATE TABLE IF NOT EXISTS ai_code_holds (
+            id           TEXT PRIMARY KEY,
+            block_id     TEXT,
+            run_id       TEXT,
+            profile_id   TEXT,
+            job_id       TEXT,
+            company      TEXT,
+            title        TEXT,
+            ats          TEXT,
+            url          TEXT,
+            code_from    TEXT,
+            code_at      TEXT,
+            expires_at   TEXT NOT NULL,
+            state        TEXT NOT NULL DEFAULT 'pending',
+            created_at   TEXT NOT NULL,
+            clicked_at   TEXT,
+            clicked_by   TEXT,
+            finished_at  TEXT,
+            detail       TEXT
+          );`);
+    exec('CREATE INDEX IF NOT EXISTS idx_codeholds_state ON ai_code_holds(state, created_at DESC);');
+  },
+
 ];
 
 // SUCCESS-TRUTH quarantine (shared by the migration above and exported for tests).
@@ -5526,12 +5558,87 @@ function aiBlockDismiss(id) {
   return changed ? aiBlockGet(id) : null;
 }
 
-// Pierre's tap on a "code ready" block. Only that kind, and only while it is still open: a tap that
-// lands after the hold expired must not click Submit on a form that is no longer there.
-function aiBlockApprove(id) {
-  const changed = run(`UPDATE ai_blocks SET status = 'approved', answer = 'tapped', resolved_at = ?
-                        WHERE id = ? AND kind = 'code_ready' AND status = 'open'`, [now(), id])?.changes ?? 0;
-  return changed ? aiBlockGet(id) : null;
+// ---------------------------------------------------------------------------
+// Pending confirmations (ai_code_holds). See the v26 migration for the why.
+// ---------------------------------------------------------------------------
+const CODE_HOLD_FINAL = new Set(['submitted', 'failed', 'expired']);
+function rowToHold(r) {
+  if (!r) return null;
+  return {
+    id: r.id, blockId: r.block_id, runId: r.run_id, profileId: r.profile_id, jobId: r.job_id,
+    company: r.company, title: r.title, ats: r.ats, url: r.url, codeFrom: r.code_from,
+    codeAt: r.code_at, expiresAt: r.expires_at, state: r.state, createdAt: r.created_at,
+    clickedAt: r.clicked_at, clickedBy: r.clicked_by, finishedAt: r.finished_at, detail: r.detail,
+  };
+}
+function codeHoldCreate({ blockId = null, runId = null, profileId = null, jobId = null, company = null, title = null,
+  ats = null, url = null, codeFrom = null, codeAt = null, expiresAt } = {}) {
+  if (!expiresAt) throw new Error('a hold needs an expiry');
+  const id = uid('hold');
+  run(`INSERT INTO ai_code_holds (id, block_id, run_id, profile_id, job_id, company, title, ats, url,
+                                  code_from, code_at, expires_at, state, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+  [id, blockId, runId, profileId ? resolveProfileId(profileId) : null, jobId, company, title, ats, url,
+    codeFrom, codeAt, expiresAt, now()]);
+  return codeHoldGet(id);
+}
+function codeHoldGet(id) { return rowToHold(get('SELECT * FROM ai_code_holds WHERE id = ?', [id])); }
+function codeHoldByBlock(blockId) {
+  return rowToHold(get('SELECT * FROM ai_code_holds WHERE block_id = ? ORDER BY created_at DESC LIMIT 1', [blockId]));
+}
+// A pending row past its expiry, or a submitting row nobody finished (the app restarted mid-click),
+// is closed here so no surface ever shows a hold whose form is gone.
+function codeHoldSweep() {
+  const t = now();
+  run(`UPDATE ai_code_holds SET state = 'expired', finished_at = ?, detail = COALESCE(detail, 'expired before a click')
+        WHERE state = 'pending' AND expires_at <= ?`, [t, t]);
+  const stuck = new Date(Date.now() - 10 * 60e3).toISOString();
+  run(`UPDATE ai_code_holds SET state = 'failed', finished_at = ?, detail = 'the click was taken but the form never reported back'
+        WHERE state = 'submitting' AND clicked_at <= ?`, [t, stuck]);
+}
+function codeHoldList({ view = 'recent', profileId = null, limit = 100 } = {}) {
+  codeHoldSweep();
+  const where = [];
+  const args = [];
+  if (profileId) { where.push('profile_id = ?'); args.push(resolveProfileId(profileId)); }
+  if (view === 'pending') where.push("state = 'pending'");
+  else if (view !== 'all') {
+    where.push("(state IN ('pending','submitting') OR finished_at >= ?)");
+    args.push(new Date(Date.now() - 15 * 60e3).toISOString());
+  }
+  args.push(Math.max(1, Math.min(500, Number(limit) || 100)));
+  return all(`SELECT * FROM ai_code_holds ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+              ORDER BY created_at DESC LIMIT ?`, args).map(rowToHold);
+}
+// Pierre's click. Claims each still-pending, unexpired row exactly once.
+function codeHoldClaim({ ids = null, all: every = false, by = 'pulse' } = {}) {
+  codeHoldSweep();
+  const targets = every
+    ? all("SELECT id FROM ai_code_holds WHERE state = 'pending'").map((r) => r.id)
+    : [...new Set((ids || []).map(String))].slice(0, 50);
+  const t = now();
+  return targets.map((id) => {
+    const changed = run(`UPDATE ai_code_holds SET state = 'submitting', clicked_at = ?, clicked_by = ?
+                          WHERE id = ? AND state = 'pending' AND expires_at > ?`,
+    [t, String(by).slice(0, 40), id, t])?.changes ?? 0;
+    const cur = codeHoldGet(id);
+    return { id, claimed: changed === 1, state: cur ? cur.state : 'unknown' };
+  });
+}
+// pending -> expired, or submitting -> submitted | failed. Returns the row when THIS call moved it.
+function codeHoldFinish(id, state, detail = null) {
+  if (!CODE_HOLD_FINAL.has(state)) throw new Error(`not a final hold state: ${state}`);
+  const from = state === 'expired' ? ['pending'] : ['submitting'];
+  const changed = run(`UPDATE ai_code_holds SET state = ?, finished_at = ?, detail = COALESCE(?, detail)
+                        WHERE id = ? AND state IN (${from.map(() => '?').join(',')})`,
+  [state, now(), detail ? String(detail).slice(0, 400) : null, id, ...from])?.changes ?? 0;
+  return changed ? codeHoldGet(id) : null;
+}
+// A new run for a person means the previous run's browser, and any form it held, is gone.
+function codeHoldExpireForProfile(profileId, why = 'a new run started, so the held form is gone') {
+  return run(`UPDATE ai_code_holds SET state = 'expired', finished_at = ?, detail = ?
+               WHERE state = 'pending' AND (profile_id = ? OR (? IS NULL AND profile_id IS NULL))`,
+  [now(), why, profileId ? resolveProfileId(profileId) : null, profileId ? resolveProfileId(profileId) : null])?.changes ?? 0;
 }
 
 function aiBlockCounts(profileId = null) {
@@ -6699,7 +6806,7 @@ module.exports = {
   expireWalledTasks, retireUnanswerableParks,
   aiLog, aiLogList, aiUsage,
   aiRunCreate, aiStepAppend, aiRunFinish, aiRunLinkJob, aiRunsBackfillJobLinks, aiRunGet, aiRunSteps, aiRunList,
-  aiBlockCreate, aiBlockList, aiBlockGet, aiBlockResolve, aiBlockDismiss, aiBlockApprove, aiBlockCounts,
+  aiBlockCreate, aiBlockList, aiBlockGet, aiBlockResolve, aiBlockDismiss, codeHoldCreate, codeHoldGet, codeHoldByBlock, codeHoldList, codeHoldClaim, codeHoldFinish, codeHoldExpireForProfile, codeHoldSweep, aiBlockCounts,
   exportAll, importAll, bulkImportApplications, wipeAllData,
   emailUpsert, emailsForJob, emailSuggestionsForJob, setEmailMatch, listEmails, emailStats, emailCursor, setEmailCursor, jobsForMatching, findJobByThread, gmailStatusFromCategory, reprocessEmails, elevateJobFromEmail, findJobByUrl,
   recordOutcome, creditOutcomeForEmail, emailsNeedingConfirm, confirmEmailLink, outcomesForJob,

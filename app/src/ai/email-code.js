@@ -118,7 +118,8 @@ function extractCode(text) {
   const found = [];
   for (const i of [...window].sort((a, b) => a - b)) {
     const line = lines[i];
-    const alone = line.trim();
+    // Greenhouse puts the code on its own line behind "# " (measured on his real mail, 30 Nov 2026).
+    const alone = line.trim().replace(/^#\s*/, '');
     if (/^[A-Za-z0-9]{4,12}$/.test(alone)) {
       const s = shapeScore(alone);
       if (s) found.push({ tok: alone, score: s + 3 });

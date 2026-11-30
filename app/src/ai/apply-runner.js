@@ -158,7 +158,7 @@ const APPLY_RULES = [
   '- "Why do you want to work here" is WRITING, not a fact. Answer it yourself from the posting',
   '  and his real history. Escalate only questions asking for a FACT you have no source for.',
   '- If, after submit, the form says a security or verification code was EMAILED to the candidate,',
-  '  call wait_for_email_code with the company. Never type a code yourself and never use it for a',
+  '  call wait_for_email_code with the company and title. Never type a code yourself and never use it for a',
   '  sign-in, an account or a password.',
   '- Leave voluntary diversity questions blank. Never solve a human check, make an account, or type',
   '  a password. Raise those for the human and move on to a different application.',
@@ -184,6 +184,12 @@ function codeSources() {
     }
   } catch (e) { log.warn(`imap reader unavailable: ${e.message}`); }
   return out;
+}
+
+function codeHoldMs() {
+  let m = 30;
+  try { m = Number((db.getSettings().autoApply || {}).codeHoldMinutes) || 30; } catch { /* default */ }
+  return Math.max(5, Math.min(40, m)) * 60e3;
 }
 
 // The phone ping. Desktop alerts already come from the alert watcher (code_ready is an alert
@@ -227,6 +233,8 @@ async function start({
     throw e;
   }
 
+  try { db.codeHoldExpireForProfile(key || null); } catch (e) { log.warn(`hold sweep failed: ${e.message}`); }
+
   // The browser belt is created here but Chrome is NOT launched — it opens lazily on the first
   // tool that needs a page, and is always torn down in the finally below, including when the run
   // crashes or is stopped. A leaked Chrome would hold the profile lock and block the next run.
@@ -260,7 +268,10 @@ async function start({
           // wall-clock end (so the 15-minute hold never outlives the run), and the phone ping.
           mailSources: codeSources,
           isAborted: () => !!(rec && rec.signal.aborted),
-          deadline: () => (rec ? Date.parse(rec.startedAt) + ((limitsForRun && limitsForRun.maxWallMs) || 30 * 60e3) : Infinity),
+          // The hold may outlast the run's own 30-minute wall (the loop only checks it between
+          // turns), so the cap is the keeper's: it stops a run after 50 minutes.
+          deadline: () => (rec ? Date.parse(rec.startedAt) + 45 * 60e3 : Infinity),
+          holdMs: codeHoldMs(),
           notify: notifyCodeReady,
         }).tools,
       ];

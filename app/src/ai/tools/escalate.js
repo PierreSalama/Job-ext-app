@@ -124,7 +124,7 @@ function makeEscalateTools(opts = {}) {
     mailSources = () => [],
     isAborted = () => false,
     deadline = () => Infinity,
-    holdMs = 15 * 60e3,
+    holdMs = 30 * 60e3,
     mailPollMs = 15000,
     tapPollMs = 3000,
     notify = () => {},
@@ -332,6 +332,27 @@ function makeEscalateTools(opts = {}) {
     return hit.name || 'submit';
   }
 
+  async function formStillHeld(p) {
+    try {
+      return !!(await p.evaluate(`(() => { const el = document.querySelector('[data-jat-code]');
+        return !!(el && el.isConnected && String(el.value || '').length >= 4); })()`));
+    } catch { return false; }
+  }
+
+  // After the click: did Greenhouse take it? Evidence only. The code box still on the page means it
+  // was refused (wrong or expired code); a thank-you means it went through; anything else is
+  // reported as not confirmed rather than guessed.
+  const AFTER_CLICK_PROBE = `(() => {
+    const txt = String((document.body && document.body.innerText) || '');
+    const box = document.querySelector('[data-jat-code]');
+    const boxShown = !!(box && box.isConnected && box.getBoundingClientRect().width);
+    return {
+      thanks: /thank you for (applying|your application|your interest)|application (has been |was )?(received|submitted)|we('ve| have) received your application/i.test(txt),
+      refused: boxShown && /invalid|incorrect|expired|does not match|try again/i.test(txt),
+      boxShown,
+    };
+  })()`;
+
   async function waitForEmailCode({ company, title }) {
     const p = page();
     if (!p) return 'NOT AVAILABLE: no browser page is attached.';
@@ -354,53 +375,91 @@ function makeEscalateTools(opts = {}) {
       return 'NOT HELD: this run has under two minutes left. Use ask_human kind "other" so Pierre can enter the code himself.';
     }
     const url = (context() || {}).url || '';
-    const mins = Math.round((end - started) / 60e3);
-    log.info(`holding ${company} for an emailed code, up to ${mins} min`);
+    const atsName = emailCode.ats(url);
+    log.info(`holding ${company} for an emailed code, up to ${Math.round((end - started) / 60e3)} min`);
 
-    const timeout = (why) => {
+    const requeue = (why) => {
       const b = raise('code_timeout', `Emailed code for ${company}: ${why}. Re-queued.`,
-        'JAT held the form open waiting for the emailed code and the tap on Submit. The job goes back in the queue.');
+        'JAT held the form open with the emailed code for a click in Nexus Pulse. The job goes back in the queue.');
       return `NOT SUBMITTED: ${why}. Block ${b.id} re-queues this job. Do NOT type a code yourself and do NOT retry submit. Move on.`;
     };
 
     const sources = mailSources() || [];
-    if (!sources.length) return timeout('no mailbox is connected to read it from (reconnect Gmail, or add the mail app password)');
+    if (!sources.length) return requeue('no mailbox is connected to read it from (reconnect Gmail, or add the mail app password)');
     const hit = await emailCode.waitForCode({
-      company, url, sinceMs: started - 10 * 60e3, deadlineMs: end, sources,
+      company, url, sinceMs: started - 10 * 60e3, deadlineMs: Math.min(end, started + 10 * 60e3), sources,
       pollMs: mailPollMs, now: clock, sleep, isAborted,
       onSourceError: (e) => log.warn(`mailbox read failed: ${e.message}`),
     });
-    if (!hit) return timeout(isAborted() ? 'the run was stopped' : `no matching code arrived within ${mins} min`);
+    if (!hit) return requeue(isAborted() ? 'the run was stopped' : 'no matching code arrived in 10 min');
 
     let filled = false;
     try {
       filled = await p.evaluate(`${SET_CODE}(${JSON.stringify(hit.code)})`);
     } catch (e) { log.warn(`could not write the code: ${e.message}`); }
     hit.code = null;                                 // never kept past this point
-    if (!filled) return timeout('the code box would not take the code');
+    if (!filled) return requeue('the code box would not take the code');
 
-    const left = Math.max(1, Math.round((end - clock()) / 60e3));
-    const b = raise('code_ready', `Code ready for ${company}${title ? ` - ${title}` : ''}. Tap Submit to send it.`,
-      `The security code from your email (from ${hit.from || 'the ATS'}) is filled in. Nothing is sent until you tap Submit. Expires in ${left} min.`);
-    try { await notify(b); } catch (e) { log.warn(`code-ready notify failed: ${e.message}`); }
+    const b = raise('code_ready', `Code ready for ${company}${title ? ` - ${title}` : ''}. Click Pierre in Nexus Pulse to submit.`,
+      `The security code from your email (from ${hit.from || 'the ATS'}) is filled in. Nothing is sent until you click.`);
+    const hold = db.codeHoldCreate({
+      blockId: b.id, runId: getRunId(), profileId, company, title: title || null, ats: atsName || null, url,
+      codeFrom: hit.from || null, codeAt: hit.at || new Date(clock()).toISOString(),
+      expiresAt: new Date(end).toISOString(),
+    });
+    log.info(`hold ${hold.id} pending for ${company}`);
+    try { await notify(b, hold); } catch (e) { log.warn(`code-ready notify failed: ${e.message}`); }
+    const closeBlock = (how) => { try { db.aiBlockResolve(b.id, how, { learn: false }); } catch { /* closed */ } };
 
-    let tapped = false;
-    while (clock() < end && !isAborted()) {
-      const cur = db.aiBlockGet(b.id);
-      if (cur && cur.status === 'approved') { tapped = true; break; }
-      if (!cur || cur.status !== 'open') break;        // skipped by Pierre
-      await sleep(tapPollMs);
+    // Wait for the click. The expiry is a conditional update too, so a click landing at the same
+    // moment either wins (submitting) or finds it expired - never both.
+    let cur = db.codeHoldGet(hold.id);
+    while (cur && cur.state === 'pending') {
+      if (isAborted() || clock() >= end) {
+        if (db.codeHoldFinish(hold.id, 'expired', isAborted() ? 'the run was stopped before a click' : 'no click before the hold ended')) {
+          try { await p.evaluate(`${SET_CODE}('')`); } catch { /* page gone */ }
+          closeBlock('expired');
+          log.info(`hold ${hold.id} expired`);
+          return requeue(isAborted() ? 'the run was stopped before the click' : 'no click in Nexus Pulse before the hold ended');
+        }
+      } else {
+        await sleep(tapPollMs);
+      }
+      cur = db.codeHoldGet(hold.id);
     }
-    if (!tapped) {
-      try { db.aiBlockDismiss(b.id); } catch { /* already closed */ }
-      try { await p.evaluate(`${SET_CODE}('')`); } catch { /* page gone */ }
-      return timeout('Submit was not tapped in time');
+    if (!cur || cur.state !== 'submitting') {
+      closeBlock('closed');
+      return requeue(`the hold ended as ${cur ? cur.state : 'missing'}`);
+    }
+
+    log.info(`hold ${hold.id} clicked by ${cur.clickedBy || 'pierre'}`);
+    if (!(await formStillHeld(p))) {
+      db.codeHoldFinish(hold.id, 'failed', 'the held form was gone when the click arrived');
+      closeBlock('form gone');
+      return requeue('the held form was gone when the click arrived');
     }
     const clicked = await clickSubmit(p).catch((e) => { log.warn(`submit click failed: ${e.message}`); return null; });
     if (!clicked) {
-      return 'Pierre tapped Submit but no submit button was found. read_page, and if it is not there use ask_human kind "other".';
+      db.codeHoldFinish(hold.id, 'failed', 'no submit button was found on the held form');
+      closeBlock('no button');
+      return requeue('no submit button was found after the click');
     }
-    return `Pierre tapped Submit and "${clicked}" was clicked. Now read the page and CONFIRM it actually submitted before logging anything.`;
+    await sleep(6000);
+    let after = null;
+    try { after = await p.evaluate(AFTER_CLICK_PROBE); } catch { /* navigated away mid-read */ }
+    if (after && after.refused) {
+      db.codeHoldFinish(hold.id, 'failed', 'Greenhouse refused the code (wrong or expired)');
+      closeBlock('code refused');
+      return requeue('the site refused the code (wrong or expired)');
+    }
+    if (after && after.thanks) {
+      db.codeHoldFinish(hold.id, 'submitted', `clicked "${clicked}"; the page thanked him`);
+      closeBlock('submitted');
+      return `SUBMITTED after Pierre's click ("${clicked}"); the page shows a thank-you. Confirm with read_page, then log_application.`;
+    }
+    db.codeHoldFinish(hold.id, 'failed', `clicked "${clicked}" but no confirmation was visible`);
+    closeBlock('unconfirmed');
+    return `Pierre clicked and "${clicked}" was pressed, but no confirmation is visible yet. read_page and CONFIRM before logging anything; if it did not go through, use ask_human kind "other".`;
   }
 
   const tools = [
@@ -409,7 +468,7 @@ function makeEscalateTools(opts = {}) {
       description: 'Use ONLY when, after you pressed submit, the application form says a security or '
         + 'verification code was EMAILED to the candidate and shows one box for it. JAT reads his '
         + 'inbox read-only, puts the code in the box itself (you never see it), and waits for Pierre '
-        + 'to tap Submit. Never for a sign-in, account or password prompt. REQUIRES the company name '
+        + 'to click Submit in Nexus Pulse. Never for a sign-in, account or password prompt. REQUIRES the company name '
         + 'as the posting writes it.',
       args: ['company', 'title'],
       guard: ({ company }) => (company ? null : 'refused: which employer is this code for?'),
