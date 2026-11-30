@@ -938,6 +938,17 @@ const MIGRATIONS = [
     exec('CREATE INDEX IF NOT EXISTS idx_codeholds_state ON ai_code_holds(state, created_at DESC);');
   },
 
+  // WHEN DID THE WALL START (Pierre, 30 Nov 2026). expireWalledTasks retired a walled task once its
+  // CREATION was a day old, so an old Indeed job put back after Pierre cleared a check was retired
+  // the first time it met the wall again: 3 of 118 within the hour, live. The day now counts from
+  // when the task was first pushed into the future and kept there (queuePatch sets and clears it).
+  // Rows walled right now start their day at this upgrade.
+  () => {
+    exec('ALTER TABLE auto_apply_tasks ADD COLUMN walled_since TEXT;');
+    const t = new Date().toISOString();
+    run("UPDATE auto_apply_tasks SET walled_since = ? WHERE state = 'queued' AND scheduled_at IS NOT NULL AND scheduled_at > ?", [t, t]);
+  },
+
 ];
 
 // SUCCESS-TRUTH quarantine (shared by the migration above and exported for tests).
@@ -3895,7 +3906,7 @@ function rowToTask(r) {
   const failure = classifyQueueFailure(r);
   return {
     id: r.id, jobId: r.job_id, state: r.state, mode: r.mode,
-    scheduledAt: r.scheduled_at, attempts: r.attempts, lastError: r.last_error,
+    scheduledAt: r.scheduled_at, walledSince: r.walled_since || null, attempts: r.attempts, lastError: r.last_error,
     rescueCount: r.rescue_count || 0,
     selfHealCount: r.self_heal_count || 0,
     transcript: safeParse(r.transcript, []),
@@ -4543,12 +4554,13 @@ function expireWalledTasks({ olderThanHours = 24, limit = 200 } = {}) {
       WHERE t.state = 'queued'
         AND t.scheduled_at IS NOT NULL
         AND t.scheduled_at > ?        -- still deferred into the future = still walled
-        AND t.created_at < ?          -- and it has been that way for a full day
+        AND t.walled_since IS NOT NULL
+        AND t.walled_since < ?        -- and it has been walled for the full bound (not: created that long ago)
         AND NOT ${AI_LANE_ATS_URL_SQL} -- a lane-partition hold, not a wall (see above)
-      ORDER BY t.created_at ASC LIMIT ?`,
+      ORDER BY t.walled_since ASC LIMIT ?`,
     [now(), cutoff, limit]);
   for (const r of rows) {
-    run(`UPDATE auto_apply_tasks SET state='skipped',
+    run(`UPDATE auto_apply_tasks SET state='skipped', walled_since=NULL,
            last_error='host verification wall did not lift within ' || ? || 'h — retired so it stops holding a queue slot',
            updated_at=? WHERE id=?`,
         [String(olderThanHours), now(), r.id]);
@@ -4585,7 +4597,7 @@ function wallLifted({ site, limit = 300 } = {}) {
       WHERE t.state = 'awaiting_review' AND t.last_error LIKE 'pile: Cloudflare%' AND ${hostSql}
       ORDER BY t.updated_at ASC LIMIT ?`, [...hostArgs, limit]);
   for (const r of piled) {
-    run(`UPDATE auto_apply_tasks SET state='queued', scheduled_at=?, updated_at=?,
+    run(`UPDATE auto_apply_tasks SET state='queued', scheduled_at=?, walled_since=NULL, updated_at=?,
            last_error='wall lifted (' || ? || ') - back in the queue, no attempt charged' WHERE id=? AND state='awaiting_review'`,
         [t, t, fam, r.id]);
   }
@@ -4594,7 +4606,7 @@ function wallLifted({ site, limit = 300 } = {}) {
       WHERE t.state = 'queued' AND t.scheduled_at IS NOT NULL AND t.scheduled_at > ? AND ${hostSql}
         AND NOT ${AI_LANE_ATS_URL_SQL}
       ORDER BY t.created_at ASC LIMIT ?`, [t, ...hostArgs, limit]);
-  for (const r of deferred) run(`UPDATE auto_apply_tasks SET scheduled_at=?, updated_at=? WHERE id=? AND state='queued'`, [t, t, r.id]);
+  for (const r of deferred) run(`UPDATE auto_apply_tasks SET scheduled_at=?, walled_since=NULL, updated_at=? WHERE id=? AND state='queued'`, [t, t, r.id]);
   return { ok: true, host: fam, requeued: piled.length, pulledForward: deferred.length };
 }
 
@@ -4765,14 +4777,21 @@ function queuePatch(id, { state, scheduledAt, lastError, transcriptAppend, attem
   let trTrim = transcript.slice(-200);
   let trJson = JSON.stringify(trTrim);
   while (trJson.length > 32768 && trTrim.length > 1) { trTrim = trTrim.slice(1); trJson = JSON.stringify(trTrim); }
+  // walled_since: the moment a queued task was first pushed into the future (a host wall, the breaker). Kept while it is
+  // handed out and walled again, cleared when it is let go now or ends; expireWalledTasks ages walls from it.
+  const nextScheduled = scheduledAt !== undefined ? scheduledAt : cur.scheduled_at;
+  const deferred = nextState === 'queued' && !!nextScheduled && Date.parse(nextScheduled) > Date.now() + 60 * 1000;
+  const nextWalledSince = deferred ? (cur.walled_since || now())
+    : (nextState === 'scheduled' || nextState === 'running' || (nextState === 'queued' && scheduledAt === undefined)) ? (cur.walled_since || null)
+    : null;
   run(`UPDATE auto_apply_tasks SET
        state = ?, mode = ?, scheduled_at = ?, attempts = attempts + ?, self_heal_count = self_heal_count + ?, last_error = ?,
        transcript = ?, park_reason = ?, pending_questions = ?, apply_route = COALESCE(?, apply_route),
        route_state = COALESCE(?, route_state), submission_evidence = ?, handoff_token = ?,
-       updated_at = ? WHERE id = ?`,
+       walled_since = ?, updated_at = ? WHERE id = ?`,
       [nextState,
        mode || cur.mode,
-       scheduledAt !== undefined ? scheduledAt : cur.scheduled_at,
+       nextScheduled,
        attemptsDelta || 0,
        selfHealDelta || 0,
        nextError,
@@ -4783,6 +4802,7 @@ function queuePatch(id, { state, scheduledAt, lastError, transcriptAppend, attem
        (routeState !== undefined && routeState !== null) ? String(routeState) : null,
        nextEvidence ? JSON.stringify(nextEvidence) : null,
        handoffToken !== undefined ? handoffToken : cur.handoff_token,
+       nextWalledSince,
        now(), id]);
   return rowToTask(get('SELECT * FROM auto_apply_tasks WHERE id = ?', [id]));
 }

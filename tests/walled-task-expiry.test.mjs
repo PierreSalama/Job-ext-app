@@ -26,7 +26,8 @@ const db = read('app', 'src', 'db.js');
 const main = read('app', 'src', 'main.js');
 
 const HOUR = 3600 * 1000;
-// Mirror the SQL predicate: queued AND scheduled_at in the future AND created_at older than cutoff.
+// Mirror the SQL predicate: queued AND scheduled_at in the future AND walled (walled_since) longer than the cutoff.
+// 30 Nov 2026: the age counts from when the wall started, not from when the task was created (wall-lifted.test.mjs).
 function retires({ state, scheduledAt, createdAt, now, olderThanHours = 24 }) {
   if (state !== 'queued') return false;
   if (!scheduledAt) return false;
@@ -66,7 +67,7 @@ test('the implementation gates on BOTH future scheduled_at and age', () => {
   assert.ok(fn.length, 'expireWalledTasks must exist');
   assert.match(fn, /state = 'queued'/, 'only the breaker deferral state');
   assert.match(fn, /scheduled_at > \?/, 'must require it to still be deferred into the future');
-  assert.match(fn, /created_at < \?/, 'must require it to have been that way for the bound');
+  assert.match(fn, /walled_since < \?/, 'must require it to have been walled for the bound (not merely created that long ago)');
   assert.match(fn, /state='skipped'/, 'retire terminally so it stops holding a queue slot');
   assert.match(fn, /LIMIT \?/, 'bounded per pass');
 });
@@ -100,7 +101,7 @@ test('BEHAVIOUR: a day-old wall retires, a fresh one and a due task do not', () 
   // short-lived second handle — the pattern rank-punish.test.mjs already uses for decay_at.
   const backdate = (taskId, ms) => {
     const h = new Database(path.join(dir, 'jat.db'));
-    try { h.run('UPDATE auto_apply_tasks SET created_at = ? WHERE id = ?', [new Date(Date.now() - ms).toISOString(), taskId]); }
+    try { const t = new Date(Date.now() - ms).toISOString(); h.run('UPDATE auto_apply_tasks SET created_at = ?, walled_since = CASE WHEN walled_since IS NULL THEN NULL ELSE ? END WHERE id = ?', [t, t, taskId]); }
     finally { h.close(); }
   };
 

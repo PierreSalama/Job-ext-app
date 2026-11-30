@@ -32,9 +32,12 @@ function heldTask(jobUrl, company) {
   const job = db.upsertJob({ company, title: 'Software Developer', status: 'started', jobUrl, source: 'test' }).job;
   mock.timers.enable({ apis: ['Date'], now: REAL_NOW - 2 * DAY });
   let task;
-  try { task = db.queueAdd(job.id, { mode: 'auto', force: true }); } finally { mock.timers.reset(); }
+  // held (walled) since then too: the sweep ages a wall from when it started (walled_since), not from creation
+  try {
+    task = db.queueAdd(job.id, { mode: 'auto', force: true });
+    if (task) db.queuePatch(task.id, { scheduledAt: new Date(REAL_NOW + 30 * DAY).toISOString() });
+  } finally { mock.timers.reset(); }
   assert.ok(task, `task for ${company} must be created`);
-  db.queuePatch(task.id, { scheduledAt: new Date(REAL_NOW + 30 * DAY).toISOString() });
   return task.id;
 }
 

@@ -105,3 +105,58 @@ test('a bad site changes nothing', () => {
   assert.equal(r.ok, false);
   assert.equal(db.queueGet(id).state, 'awaiting_review');
 });
+
+// ---------------------------------------------------------------------------
+// the 24 h wall sweep counts from when the wall started (Pierre, 30 Nov 2026: "Yes, fix it")
+// ---------------------------------------------------------------------------
+const { mock } = test;
+function oldTask(jobUrl, daysAgo) {
+  const job = db.upsertJob({ company: `Old${++n}`, title: 'Software Developer', status: 'started', jobUrl, source: 'test' }).job;
+  mock.timers.enable({ apis: ['Date'], now: Date.now() - daysAgo * DAY });
+  try { return db.queueAdd(job.id, { mode: 'auto', force: true }).id; } finally { mock.timers.reset(); }
+}
+function wallAt(id, hoursAgo, deferHours = 1) {
+  const at = Date.now() - hoursAgo * 3600e3;
+  mock.timers.enable({ apis: ['Date'], now: at });
+  try { db.queuePatch(id, { state: 'queued', scheduledAt: new Date(at + (hoursAgo + deferHours) * 3600e3).toISOString() }); } finally { mock.timers.reset(); }
+}
+
+test('an old job walled again just now is NOT retired (the 3-of-118 case)', () => {
+  const id = oldTask('https://ca.indeed.com/viewjob?jk=old1', 6);
+  wallAt(id, 0);
+  assert.ok(db.queueGet(id).walledSince, 'the wall start is recorded');
+  db.expireWalledTasks({ olderThanHours: 24 });
+  assert.equal(db.queueGet(id).state, 'queued', 'six days old but walled for minutes: keep it');
+});
+
+test('walled for a full day still retires, however young the job', () => {
+  const id = oldTask('https://ca.indeed.com/viewjob?jk=old2', 1.5);
+  wallAt(id, 25);
+  db.expireWalledTasks({ olderThanHours: 24 });
+  const t = db.queueGet(id);
+  assert.equal(t.state, 'skipped');
+  assert.match(t.lastError || '', /did not lift within 24h/);
+  assert.equal(t.walledSince, null, 'cleared once retired');
+});
+
+test('the wall clock survives a hand-out and a fresh wall, and resets when the job is let go', () => {
+  const id = oldTask('https://ca.indeed.com/viewjob?jk=old3', 3);
+  wallAt(id, 10);
+  const first = db.queueGet(id).walledSince;
+  db.queuePatch(id, { state: 'scheduled', scheduledAt: new Date().toISOString() });   // handed out when due
+  assert.equal(db.queueGet(id).walledSince, first, 'handed out: still the same wall');
+  db.queuePatch(id, { state: 'queued', scheduledAt: new Date(Date.now() + 3600e3).toISOString() });   // walled again
+  assert.equal(db.queueGet(id).walledSince, first, 'walled again: the clock keeps its start');
+  db.queuePatch(id, { state: 'queued', scheduledAt: new Date().toISOString() });   // let go now
+  assert.equal(db.queueGet(id).walledSince, null, 'due now = not walled');
+});
+
+test('wall-lifted clears the wall clock; a finished task has none', () => {
+  const id = oldTask('https://ca.indeed.com/viewjob?jk=old4', 2);
+  wallAt(id, 5);
+  db.wallLifted({ site: 'ca.indeed.com' });
+  assert.equal(db.queueGet(id).walledSince, null);
+  wallAt(id, 1);
+  db.queuePatch(id, { state: 'failed', lastError: 'test' });
+  assert.equal(db.queueGet(id).walledSince, null);
+});
