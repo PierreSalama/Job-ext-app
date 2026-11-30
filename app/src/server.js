@@ -257,6 +257,20 @@ function jobLevel(title) {
   return 1;
 }
 const SENIORITY_CAP = { any: 99, senior: 3, mid: 2, entry: 1 };
+// LEVEL PREFERENCE - a ranking nudge, never a filter (seniorityMax above is the filter).
+// Pierre, 2026-11-30: favour intermediate-level jobs, keep senior allowed. Measured on his 1,941
+// applications: titles marked intermediate / II drew a human reply 2.1% of the time (3 of 143),
+// senior 0.47% and unmarked titles 0.38%. With autoApply.preferLevel = 'intermediate' an explicit
+// intermediate / II title gains LEVEL_PREF_BONUS and a senior-or-above title loses it, so a senior
+// job only wins when its fit is clearly higher. 'any' (the default) returns 0: every other install,
+// Ashraf's included, ranks exactly as before.
+const INTERMEDIATE_RE = /\b(intermediate|interm[ée]diaire|mid[- ]?level|ii)\b|\b(?:engineer|developer|programmer|analyst|dev)\s+2\b/;
+const LEVEL_PREF_BONUS = 0.2;
+function levelPreference(title, pref) {
+  if (pref !== 'intermediate') return 0;
+  if (jobLevel(title) >= 3) return -LEVEL_PREF_BONUS;
+  return INTERMEDIATE_RE.test(String(title || '').toLowerCase()) ? LEVEL_PREF_BONUS : 0;
+}
 // Academic/research roles (postdoc, PhD-track, faculty, research fellow) are never a
 // fit for a software-dev candidate — they require a doctorate. Skip them outright
 // (EN + FR, since LinkedIn QC postings are bilingual) so they never reach apply.
@@ -529,7 +543,7 @@ function ingestDiscoveredJobs(source, jobs, { providerName = 'browser', batchId 
     if (!easyApplyIngestEligible(source || jd.source, easyApplyOnly, jd)) { noteReject('easy-apply-only: not one-click'); continue; }
     const probe = { id: null, title: jd.title, company: jd.company, jobUrl: jd.jobUrl, location: jd.location, source: source || jd.source || null };
     let isP = false, rank = 0;
-    try { const pid = db.resolveProfileId(probe.source); isP = db.isPunished(probe, pid); rank = isP ? -1 : db.rankJob(probe, pid); } catch {}
+    try { const pid = db.resolveProfileId(probe.source); isP = db.isPunished(probe, pid); rank = isP ? -1 : db.rankJob(probe, pid) + levelPreference(probe.title, s.preferLevel); } catch {}
     if (isP) { punished++; continue; }
     ranked.push({ jd, rank });
   }
@@ -917,7 +931,7 @@ async function queueNext(force = false, skipHosts = null) {
   if (!candidates.length && siteDeferred) return { task: null, reason: 'site-busy', concurrency };
   if (!candidates.length) return { task: null, reason: 'empty', concurrency };
   // Rank candidates: highest rankJob first; ties broken by oldest-first (stable original order).
-  for (const c of candidates) { try { c.rank = db.rankJob(c.j, db.resolveProfileId(c.j.source)); } catch { c.rank = 0; } }
+  for (const c of candidates) { try { c.rank = db.rankJob(c.j, db.resolveProfileId(c.j.source)) + levelPreference(c.j.title, s.preferLevel); } catch { c.rank = 0; } }
   candidates.sort((a, b) => (b.rank - a.rank) || (a.order - b.order));
   let task = candidates[0].t, job = candidates[0].j;
   if (!task) return { task: null, reason: 'empty', concurrency };
@@ -3137,4 +3151,4 @@ function stopServer() {
 
 // registrableDomainOf is exported for the tests. skip-walled-hosts kept a byte-for-byte copy of it
 // AND its own copy of the multi-part TLD set, so neither could ever disagree with this file.
-module.exports = { startServer, stopServer, broadcast, getToken, rescanAllFolders, startFolderWatchers, ingestDiscoveredJobs, jobFit, easyApplyIngestEligible, queueNext, hostAllowed, registrableDomainOf };
+module.exports = { startServer, stopServer, broadcast, getToken, rescanAllFolders, startFolderWatchers, ingestDiscoveredJobs, jobFit, easyApplyIngestEligible, queueNext, hostAllowed, registrableDomainOf, levelPreference };

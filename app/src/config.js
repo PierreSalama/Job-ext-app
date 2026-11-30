@@ -305,6 +305,7 @@ const DEFAULTS = {
     salaryFloor: 0,
     experienceYears: 0,           // your years of experience; >0 = skip jobs that demand many more
     seniorityMax: 'any',          // 'any' | 'entry' | 'mid' | 'senior' — skip roles above this level
+    preferLevel: 'any',           // 'any' | 'intermediate' — RANK intermediate/II titles first, senior after (still allowed)
     // Require a discovered job's TITLE to match at least one of your keywords before applying.
     // Without this the relevance gate is negative-only (keywords built the search query but nothing
     // re-checked the results), so anything the search dragged in that wasn't explicitly banned got
