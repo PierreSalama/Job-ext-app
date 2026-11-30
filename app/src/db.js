@@ -4556,6 +4556,48 @@ function expireWalledTasks({ olderThanHours = 24, limit = 200 } = {}) {
   return rows.length;
 }
 
+// A HOST'S WALL LIFTED (Pierre, 30 Nov 2026). Pierre answered the "Verify you are human" page himself, in the
+// applier Chrome, from the Nexus Pulse bot-check viewer (BotView reports the moment the page stopped being a wall).
+// The jobs that wall stopped go back to work at once instead of waiting out the breaker or a manual clear:
+//   - 'awaiting_review' rows on the human-check pile for Cloudflare ("pile: Cloudflare check ...") -> 'queued', due now.
+//     They never reached a form (the wall was at page open), so no attempt is charged.
+//   - 'queued' rows the breaker deferred into the future -> due now. NOT the AI-lane ATS rows: the lane partition holds
+//     those 30 days out on purpose (see AI_LANE_ATS_URL_SQL above).
+// Only that host's family is touched: "ca.indeed.com" -> every *indeed.com job, never another site's.
+function wallHostFamily(site) {
+  const h = String(site || '').trim().toLowerCase().replace(/^https?:\/\//, '').split(/[/?#:]/)[0].replace(/^www\./, '');
+  if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(h)) return null;
+  const parts = h.split('.');
+  // registrable part: the last two labels, or three for a two-letter country second level (co.uk, com.au)
+  const two = parts.slice(-2).join('.');
+  return parts.length >= 3 && /^(co|com|org|net|gov|ac)$/.test(parts[parts.length - 2]) && parts[parts.length - 1].length === 2
+    ? parts.slice(-3).join('.') : two;
+}
+
+function wallLifted({ site, limit = 300 } = {}) {
+  const fam = wallHostFamily(site);
+  if (!fam) return { ok: false, error: 'site must be a host name like ca.indeed.com' };
+  const t = now();
+  const hostSql = `(lower(coalesce(j.job_url, '')) LIKE ? OR lower(coalesce(j.job_url, '')) LIKE ?)`;
+  const hostArgs = [`%://${fam}/%`, `%.${fam}/%`];
+  const piled = all(
+    `SELECT t.id AS id FROM auto_apply_tasks t JOIN jobs j ON j.id = t.job_id
+      WHERE t.state = 'awaiting_review' AND t.last_error LIKE 'pile: Cloudflare%' AND ${hostSql}
+      ORDER BY t.updated_at ASC LIMIT ?`, [...hostArgs, limit]);
+  for (const r of piled) {
+    run(`UPDATE auto_apply_tasks SET state='queued', scheduled_at=?, updated_at=?,
+           last_error='wall lifted (' || ? || ') - back in the queue, no attempt charged' WHERE id=? AND state='awaiting_review'`,
+        [t, t, fam, r.id]);
+  }
+  const deferred = all(
+    `SELECT t.id AS id FROM auto_apply_tasks t JOIN jobs j ON j.id = t.job_id
+      WHERE t.state = 'queued' AND t.scheduled_at IS NOT NULL AND t.scheduled_at > ? AND ${hostSql}
+        AND NOT ${AI_LANE_ATS_URL_SQL}
+      ORDER BY t.created_at ASC LIMIT ?`, [t, ...hostArgs, limit]);
+  for (const r of deferred) run(`UPDATE auto_apply_tasks SET scheduled_at=?, updated_at=? WHERE id=? AND state='queued'`, [t, t, r.id]);
+  return { ok: true, host: fam, requeued: piled.length, pulledForward: deferred.length };
+}
+
 // Repair PASSIVE-CAPTURE false submits: auto-apply-discovered jobs that the page
 // detector stamped 'submitted' even though their auto-apply task never actually
 // completed (a clicked-but-failed Easy-Apply / external flow — the "I never applied to
@@ -6815,7 +6857,7 @@ module.exports = {
   setSignedOut, clearSignedOut, isSignedOut, signedOutStatus, signedOutEligible,
   aiPerformance,
   aiLogForJob,
-  expireWalledTasks, retireUnanswerableParks,
+  expireWalledTasks, retireUnanswerableParks, wallLifted, wallHostFamily,
   aiLog, aiLogList, aiUsage,
   aiRunCreate, aiStepAppend, aiRunFinish, aiRunLinkJob, aiRunsBackfillJobLinks, aiRunGet, aiRunSteps, aiRunList,
   aiBlockCreate, aiBlockList, aiBlockGet, aiBlockResolve, aiBlockDismiss, codeHoldCreate, codeHoldCreateDryRun, codeHoldGet, codeHoldByBlock, codeHoldList, codeHoldClaim, codeHoldFinish, codeHoldExpireForProfile, codeHoldSweep, aiBlockCounts,

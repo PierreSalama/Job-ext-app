@@ -2242,6 +2242,22 @@ async function handle(req, res, parsed) {
     broadcast('queue.updated', { action: 'signed-in' });
     return sendJson(res, 200, { ok: true, ...db.signedOutStatus() });
   }
+  // BOT CHECK ANSWERED (Pierre, 30 Nov 2026). BotView watches the applier Chrome; when the "Verify you are human" page
+  // Pierre ticked himself (from the Nexus Pulse viewer) turns back into the real page, it posts here. The jobs that wall
+  // held go back in the queue now, and the extension is told to forget its walls so it does not sit out the breaker.
+  // Never solves anything itself: it only runs after a human already answered the page.
+  if (req.method === 'POST' && pathname === '/auto-apply/wall-lifted') {
+    const body = await readJson(req);
+    const r = db.wallLifted({ site: body.site, limit: Math.min(Math.max(Number(body.limit) || 300, 1), 1000) });
+    if (!r.ok) return sendJson(res, 400, r);
+    if (!extLink.clearBreakerToken) {
+      extLink.clearBreakerToken = `cb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      extLink.clearBreakerArmedAt = Date.now();
+    }
+    log.info(`wall lifted on ${r.host} (${String(body.source || 'unknown').slice(0, 20)}): ${r.requeued} requeued, ${r.pulledForward} pulled forward; ext clear-breaker armed`);
+    broadcast('queue.updated', { action: 'wall-lifted', host: r.host });
+    return sendJson(res, 200, { ...r, clearBreaker: extLink.clearBreakerToken });
+  }
   if (req.method === 'GET' && pathname === '/auto-apply/easyapply-status') {
     return sendJson(res, 200, { ok: true, ...db.easyApplyStatus() });
   }
