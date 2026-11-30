@@ -4491,15 +4491,29 @@ function retireUnanswerableParks({ loginAfterDays = 7, limit = 500 } = {}) {
 // The bound resolves both concerns: a transient wall (hours) still defers and retries untouched;
 // only a task that has been un-dispatchable for a full day is retired. `attempts = 0` is the
 // signature of the 07-20 bug (never even tried), so age — not attempts — is the correct gate here.
+//
+// NOT FOR AI-LANE ATS ROWS (2026-11-30). A future scheduled_at is not proof of a wall: the lane
+// partition (Server-PC lane-partition.mjs) holds every Greenhouse / Lever / Ashby row 30 days out on
+// purpose, so the extension lane never picks a form it cannot finish while the AI lane still can.
+// This sweep read that hold as "walled for a day" and retired them untried. Measured on Pierre's
+// node: 44 of the 63 Greenhouse/Lever/Ashby jobs created in 14 days were skipped with this exact
+// message and attempts=0 - the best-replying lane (Lever 4.0%, Greenhouse 0.93% vs LinkedIn 0.09%)
+// losing 70% of its supply. Those hosts have no Cloudflare wall in the extension's breaker, so
+// leaving them out costs nothing the sweep was built for.
+const AI_LANE_ATS_URL_SQL = `(lower(coalesce(j.job_url, '')) LIKE '%greenhouse.io%'
+           OR lower(coalesce(j.job_url, '')) LIKE '%lever.co%'
+           OR lower(coalesce(j.job_url, '')) LIKE '%ashbyhq.com%')`;
 function expireWalledTasks({ olderThanHours = 24, limit = 200 } = {}) {
   const cutoff = new Date(Date.now() - Math.max(1, olderThanHours) * 3600 * 1000).toISOString();
   const rows = all(
-    `SELECT id FROM auto_apply_tasks
-      WHERE state = 'queued'
-        AND scheduled_at IS NOT NULL
-        AND scheduled_at > ?          -- still deferred into the future = still walled
-        AND created_at < ?            -- and it has been that way for a full day
-      ORDER BY created_at ASC LIMIT ?`,
+    `SELECT t.id AS id FROM auto_apply_tasks t
+       LEFT JOIN jobs j ON j.id = t.job_id
+      WHERE t.state = 'queued'
+        AND t.scheduled_at IS NOT NULL
+        AND t.scheduled_at > ?        -- still deferred into the future = still walled
+        AND t.created_at < ?          -- and it has been that way for a full day
+        AND NOT ${AI_LANE_ATS_URL_SQL} -- a lane-partition hold, not a wall (see above)
+      ORDER BY t.created_at ASC LIMIT ?`,
     [now(), cutoff, limit]);
   for (const r of rows) {
     run(`UPDATE auto_apply_tasks SET state='skipped',

@@ -610,5 +610,49 @@
   {
     "ats": "ashby",
     "token": "hightouch"
+  },
+  {
+    "ats": "greenhouse",
+    "token": "okta"
+  },
+  {
+    "ats": "greenhouse",
+    "token": "questrade"
+  },
+  {
+    "ats": "greenhouse",
+    "token": "konradgroup"
+  },
+  {
+    "ats": "greenhouse",
+    "token": "alayacare"
+  },
+  {
+    "ats": "ashby",
+    "token": "lightspeedhq"
+  },
+  {
+    "ats": "ashby",
+    "token": "loopio"
+  },
+  {
+    "ats": "ashby",
+    "token": "snowflake"
+  },
+  {
+    "ats": "ashby",
+    "token": "procurify"
+  },
+  {
+    "ats": "lever",
+    "token": "fullscript"
+  },
+  {
+    "ats": "lever",
+    "token": "achievers"
+  },
+  {
+    "ats": "lever",
+    "token": "caseware"
   }
 ]
