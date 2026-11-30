@@ -146,6 +146,16 @@ test('an expired hold cannot be claimed and leaves the recent list once it is ol
   assert.equal(db.codeHoldFinish(h.id, 'expired'), null, 'expiring twice is a no-op');
 });
 
+test('a dry-run hold goes pending -> submitted on its click and sends nothing', () => {
+  const h = db.codeHoldCreateDryRun({ minutes: 2 });
+  assert.equal(h.state, 'pending');
+  assert.ok(db.codeHoldList({ view: 'pending' }).some((x) => x.id === h.id), 'Pulse would see it');
+  const [r] = db.codeHoldClaim({ ids: [h.id] });
+  assert.deepEqual([r.claimed, r.state], [true, 'submitted']);
+  assert.match(db.codeHoldGet(h.id).detail, /nothing was sent/);
+  assert.equal(db.codeHoldClaim({ ids: [h.id] })[0].claimed, false, 'a second click does nothing');
+});
+
 test('a new run for the person expires the old held form', () => {
   const h = db.codeHoldCreate({ company: 'E', expiresAt: later(20) });
   assert.ok(db.codeHoldExpireForProfile(null) >= 1);

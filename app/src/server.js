@@ -2718,6 +2718,14 @@ async function handle(req, res, parsed) {
     broadcast('ai-apply.code-hold', { results });
     return sendJson(res, 200, { ok: true, results });
   }
+  // A dry-run hold with no form behind it, so the Pulse glow and click can be proven without a real
+  // application. Claiming it finishes it as submitted with "nothing was sent".
+  if (req.method === 'POST' && pathname === '/ai-apply/code-holds/test') {
+    const body = await readJson(req).catch(() => ({}));
+    const hold = db.codeHoldCreateDryRun({ minutes: body.minutes });
+    broadcast('ai-apply.code-hold', { results: [{ id: hold.id, claimed: false, state: hold.state }] });
+    return sendJson(res, 200, { ok: true, hold });
+  }
   // The Submit button on a "Code ready" card in the app does the same claim as a Pulse click.
   if (req.method === 'POST' && (jm = m(/^\/ai-apply\/blocks\/([^/]+)\/approve$/))) {
     const hold = db.codeHoldByBlock(jm[1]);

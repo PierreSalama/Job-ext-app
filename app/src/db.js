@@ -5621,9 +5621,20 @@ function codeHoldClaim({ ids = null, all: every = false, by = 'pulse' } = {}) {
     const changed = run(`UPDATE ai_code_holds SET state = 'submitting', clicked_at = ?, clicked_by = ?
                           WHERE id = ? AND state = 'pending' AND expires_at > ?`,
     [t, String(by).slice(0, 40), id, t])?.changes ?? 0;
+    // A DRY-RUN hold (POST /ai-apply/code-holds/test) has no form behind it. It proves the click
+    // path from Nexus Pulse end to end and finishes at once, sending nothing.
+    if (changed === 1 && (codeHoldGet(id) || {}).runId === DRY_RUN_HOLD) {
+      codeHoldFinish(id, 'submitted', 'dry run: the click arrived; nothing was sent');
+    }
     const cur = codeHoldGet(id);
     return { id, claimed: changed === 1, state: cur ? cur.state : 'unknown' };
   });
+}
+const DRY_RUN_HOLD = 'dry-run';
+function codeHoldCreateDryRun({ minutes = 5, company = 'DRY RUN (nothing is sent)', title = 'Test of the Nexus Pulse click' } = {}) {
+  const m = Math.max(1, Math.min(30, Number(minutes) || 5));
+  return codeHoldCreate({ runId: DRY_RUN_HOLD, company, title, ats: 'test', codeFrom: 'test',
+    codeAt: now(), expiresAt: new Date(Date.now() + m * 60e3).toISOString() });
 }
 // pending -> expired, or submitting -> submitted | failed. Returns the row when THIS call moved it.
 function codeHoldFinish(id, state, detail = null) {
@@ -5637,7 +5648,8 @@ function codeHoldFinish(id, state, detail = null) {
 // A new run for a person means the previous run's browser, and any form it held, is gone.
 function codeHoldExpireForProfile(profileId, why = 'a new run started, so the held form is gone') {
   return run(`UPDATE ai_code_holds SET state = 'expired', finished_at = ?, detail = ?
-               WHERE state = 'pending' AND (profile_id = ? OR (? IS NULL AND profile_id IS NULL))`,
+               WHERE state = 'pending' AND COALESCE(run_id, '') <> 'dry-run'
+                 AND (profile_id = ? OR (? IS NULL AND profile_id IS NULL))`,
   [now(), why, profileId ? resolveProfileId(profileId) : null, profileId ? resolveProfileId(profileId) : null])?.changes ?? 0;
 }
 
@@ -6806,7 +6818,7 @@ module.exports = {
   expireWalledTasks, retireUnanswerableParks,
   aiLog, aiLogList, aiUsage,
   aiRunCreate, aiStepAppend, aiRunFinish, aiRunLinkJob, aiRunsBackfillJobLinks, aiRunGet, aiRunSteps, aiRunList,
-  aiBlockCreate, aiBlockList, aiBlockGet, aiBlockResolve, aiBlockDismiss, codeHoldCreate, codeHoldGet, codeHoldByBlock, codeHoldList, codeHoldClaim, codeHoldFinish, codeHoldExpireForProfile, codeHoldSweep, aiBlockCounts,
+  aiBlockCreate, aiBlockList, aiBlockGet, aiBlockResolve, aiBlockDismiss, codeHoldCreate, codeHoldCreateDryRun, codeHoldGet, codeHoldByBlock, codeHoldList, codeHoldClaim, codeHoldFinish, codeHoldExpireForProfile, codeHoldSweep, aiBlockCounts,
   exportAll, importAll, bulkImportApplications, wipeAllData,
   emailUpsert, emailsForJob, emailSuggestionsForJob, setEmailMatch, listEmails, emailStats, emailCursor, setEmailCursor, jobsForMatching, findJobByThread, gmailStatusFromCategory, reprocessEmails, elevateJobFromEmail, findJobByUrl,
   recordOutcome, creditOutcomeForEmail, emailsNeedingConfirm, confirmEmailLink, outcomesForJob,
