@@ -204,6 +204,17 @@ describeBrowser('CDP harness drives a real Chrome end to end', async (t) => {
       assert.ok(blurs >= 1, 'fill() must blur — the Ashby submit rejection came from not blurring');
     });
 
+    // Konrad, 2026-12-01: a retried fill appended ("PierrePierrePierre") and the run parked.
+    await t.test('a second fill REPLACES the value, it never appends', async () => {
+      await page.readTree();
+      const ref = page.find('Phone number')[0].ref;
+      await page.fill(ref, 'Pierre');
+      await page.fill(ref, 'Pierre');
+      assert.equal(await page.evaluate('document.getElementById("phone").value'), 'Pierre');
+      await page.fill(ref, '+1 647 963 7745');
+      assert.equal(await page.evaluate('document.getElementById("phone").value'), '+1 647 963 7745');
+    });
+
     await t.test('attaches a REAL file whose bytes the page can read back', async () => {
       await page.readTree();
       const ref = page.find('Resume')[0].ref;

@@ -856,6 +856,14 @@ async function attachPage(opts = {}) {
   async function fill(ref, text, { blur = true } = {}) {
     await scrollIntoView(ref);
     await focus(ref);
+    // Replace, never append. Konrad/Greenhouse 2026-12-01: each retry of fill added another copy,
+    // the First Name box read "PierrePierrePierre", and the agent had no tool that could clear it,
+    // so the run parked. Select-all + Backspace as real keys (same as pickSuggestion), because
+    // setting .value on a React-controlled input is invisible to React's own state.
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
     await cdp.send('Input.insertText', { text: String(text) });
     if (blur) await pressKey('Tab');
     return true;
