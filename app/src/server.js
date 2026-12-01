@@ -16,6 +16,7 @@ const fs = require('fs');
 const path = require('path');
 const db = require('./db');
 const safety = require('./safety');
+const workdayGate = require('./workday-gate');
 const { isNonAttemptSkip } = require('./apply-outcome');
 const watchlist = require('./watchlist');
 const salary = require('./salary');
@@ -775,6 +776,7 @@ async function queueNext(force = false, skipHosts = null) {
     if (passedOver.length < 40) passedOver.push({ taskId: t.id, source: (j && j.source) || '', why });
   };
   let siteDeferred = false;
+  let workdayDeferred = false;   // a Workday job waited on its employer's OK / sign-in (workday-gate.js)
   let siteGapDeferred = false;
   let siteGapNextAt = null;
   // PER-SITE in-flight COUNT (not a boolean) + per-site last-start clock — drives the cap +
@@ -861,6 +863,11 @@ async function queueNext(force = false, skipHosts = null) {
       broadcast('queue.updated', { taskId: t.id, state: 'skipped' });
       continue;
     }
+    // WORKDAY EMPLOYER GATE (workday-gate.js): a Workday job needs an account at that employer,
+    // which needs Pierre's OK and his own sign-in. Until the employer is signed in, hold the job
+    // queued (never skip it). Not force-bypassable: "run now" cannot create an account either.
+    const wdHold = workdayGate.holdReason(j, db.getSettings());
+    if (wdHold) { workdayDeferred = true; passOver(t, j, wdHold); continue; }
     if (cooledDown && !db.easyApplyEligible(j)) { easyApplyDeferred = true; passOver(t, j, 'easyapply-cooldown: LinkedIn job held while the daily cap is spent'); continue; }
     // SIGNED OUT: a signed-out browser cannot apply on LinkedIn, so dispatching LinkedIn jobs would
     // only generate sign-in-wall requests. Hold them (not skip — they are perfectly good jobs) and
@@ -951,6 +958,8 @@ async function queueNext(force = false, skipHosts = null) {
   if (!candidates.length && signedOutDeferred) return { task: null, reason: 'signed-out', concurrency, signedOut: db.signedOutStatus(), passedOver: passOverSummary() };
   // Held back for a host serving a verification wall — idling on purpose, not out of work.
   if (!candidates.length && hostDeferred) return { task: null, reason: 'host-cooldown', concurrency, passedOver: passOverSummary() };
+  // Only Workday jobs were waiting, on Pierre's OK or sign-in for their employer: say so, not 'empty'.
+  if (!candidates.length && workdayDeferred && !siteGapDeferred && !siteDeferred) return { task: null, reason: 'workday-employer', concurrency, passedOver: passOverSummary() };
   // Per-site gap wins over site-busy as the idle reason so the pump's gapTimer wakes it exactly
   // when the next same-site start becomes eligible (bounded), instead of idling to the next alarm.
   if (!candidates.length && siteGapDeferred) return { task: null, reason: 'gap', nextEligibleAt: new Date(siteGapNextAt).toISOString(), concurrency };
@@ -2240,6 +2249,32 @@ async function handle(req, res, parsed) {
   // outstanding questions — surfaced in the Applications page to finish in place.
   if (req.method === 'GET' && pathname === '/auto-apply/needs-you') {
     return sendJson(res, 200, { ok: true, items: db.queueNeedsYou() });
+  }
+  // WORKDAY EMPLOYERS (workday-gate.js). One card per employer whose jobs are held, plus the stored
+  // state. approve records Pierre's OK for ONE employer and must say who gave it; it creates no
+  // account. signed-in / signed-out are reported by the applier when it sees the employer's account
+  // menu or its sign-in page.
+  if (req.method === 'GET' && pathname === '/workday/employers') {
+    const settings = db.getSettings();
+    const queued = db.queueList({ state: 'queued' }).map((t) => ({ ...t, job: t.job || db.getJob(t.jobId) || {} }));
+    return sendJson(res, 200, {
+      ok: true,
+      employers: (settings.autoApply && settings.autoApply.workday && settings.autoApply.workday.employers) || {},
+      cards: workdayGate.employerCards(queued, settings),
+    });
+  }
+  if (req.method === 'POST' && (jm = m(/^\/workday\/employers\/([a-z0-9-]+)\/(approve|signed-in|signed-out)$/))) {
+    const body = await readJson(req);
+    const settings = db.getSettings();
+    const r = jm[2] === 'approve'
+      ? workdayGate.approvePatch(settings, jm[1], { label: body.label, by: body.by })
+      : jm[2] === 'signed-in'
+        ? workdayGate.signedInPatch(settings, jm[1], { evidence: body.evidence })
+        : workdayGate.signedOutPatch(settings, jm[1], {});
+    if (!r.ok) return sendJson(res, 409, { ok: false, error: r.error });
+    if (r.patch) db.patchSettings(r.patch);
+    log.info(`workday employer ${jm[1]} ${jm[2]}${r.unchanged ? ' (unchanged)' : ''}${body.by ? ` by ${String(body.by).slice(0, 60)}` : ''}`);
+    return sendJson(res, 200, { ok: true, employer: workdayGate.employerState(db.getSettings(), jm[1]), unchanged: !!r.unchanged });
   }
   // Auto-apply outcome history (the "submissions data" view): ?days=N[&state=]
   if (req.method === 'GET' && pathname === '/auto-apply/history') {
