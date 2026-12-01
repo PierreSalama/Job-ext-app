@@ -290,6 +290,7 @@ const DEFAULTS = {
       },
     },
     easyApplyOnly: false,         // OFF = include normal/external postings and let the runner hand off to company/ATS forms when possible
+    skipPredictedExternal: 'on', // v11.161: retire JobSpy LinkedIn results with no LinkedIn job id before dispatch ('on' | 'shadow' | 'off')
     keywords: [],                 // e.g. ['software engineer', 'data analyst']
     locations: [],                // GEOGRAPHY ONLY — e.g. ['Toronto, ON', 'Canada']. NEVER a work-mode
                                   // ('remote'/'hybrid'/'onsite' belong in workModes); empty = country-wide.

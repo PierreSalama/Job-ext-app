@@ -806,6 +806,21 @@ async function queueNext(force = false, skipHosts = null) {
   // single timer stalled the whole pipeline (live: 321 queued, nothing running all night).
   // Holding them here lets us fall back to one when there is genuinely nothing else to do.
   const gapOnly = [];
+  // PREDICTED-EXTERNAL EARLY SKIP (v11.161.0). A JobSpy LinkedIn result with no LinkedIn job id is
+  // almost never Easy Apply (live 30 Nov 2026: 1 done out of ~108), yet each one still took a dispatch
+  // slot - open the tab, look, skip "no Easy Apply" - plus the pacing gap after it. Retire them here,
+  // before dispatch, while Easy-Apply-only is genuinely in force (same expression as ingest: when the
+  // cooldown or supply fallback has relaxed it, external postings are wanted and are left alone).
+  // autoApply.skipPredictedExternal: 'on' (default) | 'shadow' (count only, change nothing) | 'off'.
+  // The lastError wording deliberately avoids the supply-exhaustion regex, and 'skipped early:' rows
+  // are excluded from both that window and the soft daily cap: no tab was opened, so no attempt.
+  const predictedMode = ['on', 'shadow', 'off'].includes(s.skipPredictedExternal) ? s.skipPredictedExternal : 'on';
+  let predictedGate = false;
+  if (predictedMode !== 'off') {
+    try { predictedGate = s.easyApplyOnly !== false && !cooledDown && !db.easyApplySupplyExhausted(); } catch {}
+  }
+  let predictedSkipped = 0;
+  let predictedShadow = 0;
   for (let i = queued.length - 1; i >= 0; i--) {
     const t = queued[i];
     const j = db.getJob(t.jobId);
@@ -820,6 +835,15 @@ async function queueNext(force = false, skipHosts = null) {
       broadcast('queue.updated', { taskId: t.id, state: 'skipped' });
       continue;
     }
+    let predicted = false;
+    if (predictedGate) { try { predicted = db.predictedExternalLinkedIn(j); } catch {} }
+    if (predicted && predictedMode === 'on') {
+      db.queuePatch(t.id, { state: 'skipped', lastError: 'skipped early: predicted external (JobSpy LinkedIn result without a LinkedIn job id)' });
+      broadcast('queue.updated', { taskId: t.id, state: 'skipped' });
+      predictedSkipped++;
+      continue;
+    }
+    if (predicted) predictedShadow++;   // shadow: counted, still dispatchable
     let punished = false;
     try { punished = db.isPunished(j, db.resolveProfileId(j.source)); } catch {}
     if (punished) {
@@ -901,6 +925,8 @@ async function queueNext(force = false, skipHosts = null) {
     candidates.push({ t, j, order: i });   // order = oldest-first index (lower = older)
     if (candidates.length >= SCAN_TARGET) break;   // window full - rank these rather than walk the rest
   }
+  if (predictedSkipped) log.info(`queue: skipped early ${predictedSkipped} predicted-external LinkedIn job(s) before dispatch`);
+  if (predictedShadow) log.info(`queue: shadow - would skip early ${predictedShadow} predicted-external LinkedIn job(s) (autoApply.skipPredictedExternal=shadow)`);
   // Nothing dispatchable BUT we held back LinkedIn jobs for the cooldown → tell the pump
   // why it's idling (it isn't out of work; it's waiting out the Easy-Apply cap).
   // Nothing at all is runnable but some jobs are only waiting on the intra-site gap → release the

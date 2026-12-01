@@ -5060,7 +5060,8 @@ function queueRunStats() {
   const dispatchedDay = get(
     `SELECT COUNT(*) AS n FROM auto_apply_tasks
      WHERE state IN ('done','awaiting_review','failed','skipped','parked','awaiting_input')
-       AND updated_at >= ?`,
+       AND updated_at >= ?
+       AND COALESCE(last_error,'') NOT LIKE 'skipped early:%'`,   // retired before dispatch (v11.161.0): no tab was opened
     [dayAgo]).n;
   const lastRun = get(
     `SELECT MAX(updated_at) AS t FROM auto_apply_tasks WHERE state IN ('done','awaiting_review','failed')`).t;
@@ -5461,6 +5462,7 @@ function easyApplySupplyExhausted({ window = 25, minSkips = 10 } = {}) {
   try {
     rows = all(`SELECT state, last_error FROM auto_apply_tasks
                  WHERE state IN ('done','verified_done','awaiting_review','skipped')
+                   AND COALESCE(last_error,'') NOT LIKE 'skipped early:%'
                  ORDER BY updated_at DESC LIMIT ?`, [Math.max(1, Number(window) || 25)]);
   } catch { return false; }
   // Too little history to judge — never relax on a thin sample.
@@ -5479,6 +5481,32 @@ function easyApplyStatus() {
     observedLimit: Number(kvGet('easyApplyObservedLimit')) || null,
     submitted24h: easyApplySubmitted24h(),
   };
+}
+
+// PREDICTED EXTERNAL (v11.161.0). Is this a LinkedIn posting we can already tell has NO Easy Apply,
+// before a dispatch slot is spent finding out? JobSpy's LinkedIn results carry no LinkedIn job id
+// (externalId) and no Easy-Apply flag (applyCapability 'unknown'), while the extension's own scrape
+// of the f_AL (Easy Apply) search always records the id. Measured on Pierre's live queue 30 Nov
+// 2026: LinkedIn tasks WITHOUT an id finished 1 done out of ~108 (the rest "no Easy Apply" /
+// external skips, each costing a full open-the-tab-and-look cycle plus the pacing gap after it);
+// tasks WITH an id finished 428 done. Shadow run on a copy of that DB (11.161 build): no-id rows
+// found by JobSpy finished 0 done + 1 awaiting review of 23; no-id rows with NO provenance row at
+// all (older rows / ingests without a batch) finished 1 done of 88; rows with an id, 435 done.
+// So: LinkedIn + no externalId predicts external, UNLESS provenance says the extension's browser
+// scrape (or any non-JobSpy provider) found it, or it was recorded as easy_apply.
+function predictedExternalLinkedIn(job) {
+  if (!job || !job.id || job.externalId) return false;
+  let linkedin = String(job.source || '').toLowerCase() === 'linkedin';
+  if (!linkedin) { try { linkedin = classifyAts(job.jobUrl).ats === 'linkedin'; } catch {} }
+  if (!linkedin) return false;
+  let row = null;
+  try {
+    row = get(`SELECT provider, apply_capability FROM job_discovery_provenance
+                WHERE job_id=? ORDER BY discovered_at DESC LIMIT 1`, [job.id]);
+  } catch { return false; }
+  if (!row) return true;   // no provenance: older JobSpy-era row - behaves the same (1 done of 88)
+  if (String(row.apply_capability || '') === 'easy_apply') return false;
+  return String(row.provider || '') === 'jobspy';
 }
 
 // Is this candidate job dispatchable RIGHT NOW given the Easy-Apply cooldown? During a
@@ -6870,7 +6898,7 @@ module.exports = {
   discoveryFallbackQueue, discoveryFallbackNext, discoveryFallbackComplete, discoveryHealth, reconcileDiscovery, reconcileAiRuns, deadSources, falseMaybes, pipelineHealth,
   queueList, queueGet, queueHistory, queueBreakdown, jobUrlsForAtsHarvest, summarizeRun, queueRunSummary, queueLive, queueAdd, queuePatch, queueDelete, queueRunStats, queueParkedQuestions, queueNeedsYou, queueRetryParked, retryStaleQueue, reconcileStaleRunning, reclaimDeadParks, reconcileFalseSubmits, quarantineUntrustworthyDone, recoverRaceLostSubmissions, recoverVerifiedEvidenceFromTranscript, creditRaceLostBacklog, isTrustworthyEvidence, saveIntakeAnswer,
   classifyQueueFailure, taskSiteKey, queueActiveSiteKeys, lastStartBySiteKey,
-  setEasyApplyCooldown, easyApplyCooledDown, easyApplySupplyExhausted, easyApplyStatus, easyApplyEligible, easyApplySubmitted24h,
+  setEasyApplyCooldown, easyApplyCooledDown, easyApplySupplyExhausted, predictedExternalLinkedIn, easyApplyStatus, easyApplyEligible, easyApplySubmitted24h,
   recordPlatformTouch, downgradePlatformTouch, platformTouchCounts, lastPlatformTouchAt, lastPlatformApplyAt, prunePlatformTouches,
   triageRecord, triageUnreviewed, triagePendingEscalations, triageCoverage,
   applyTriageVerdicts, triageOrphans, selfEmailAddresses,
