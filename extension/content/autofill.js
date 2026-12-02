@@ -634,6 +634,46 @@ export function expectsYesNo(label) {
 // boolean field — only non-boolean strings are withheld).
 const YESNO_VALUE_RX = /^\s*(?:yes|y|true|oui|si|sí|ja|no|n|false|non|nein|n\/a)\b/i;
 
+// WHOSE THREE YEARS? (the extension half of the 2026-09-05 fix in app/src/ai/deterministic.js)
+//
+// profile.yearsExperience is ONE number: his total professional years. PROFILE_PATTERNS matched
+// any label with "years … experience" to it, so every "how many years of work experience do you
+// have with <X>" got that number whatever X was. Live, 2 Dec 2026: 285 sent applications at 167
+// companies claimed years of Java, Azure, Angular, Drupal, PHP, WPF and more that he has never
+// used, and the capture step then stored the claim in the answer bank, which fed it back in.
+// The fill only uses the profile number when the question is generic. A question naming a subject
+// falls through to the answer path (learned memory → deterministic floor → AI), which checks the
+// subject against his résumé. The word list mirrors YEARS_GENERIC in deterministic.js (CommonJS,
+// so it cannot be imported here), plus question chrome and the French equivalents.
+const YEARS_GENERIC_EXT = new Set([
+  'years', 'year', 'yrs', 'experience', 'experiences', 'work', 'working', 'worked', 'professional',
+  'professionally', 'total', 'overall', 'relevant', 'related', 'industry', 'commercial', 'full',
+  'time', 'hands', 'on', 'using', 'use', 'with', 'of', 'do', 'you', 'have', 'how', 'many', 'much',
+  'long', 'does', 'your', 'the', 'an', 'in', 'and', 'or', 'for', 'to', 'at', 'as', 'is', 'are',
+  'please', 'select', 'approximately', 'about', 'least', 'minimum', 'combined', 'cumulative',
+  'software', 'development', 'developing', 'developer', 'engineer', 'engineering', 'programming',
+  'coding', 'technical', 'technology', 'tech', 'computer', 'science', 'field', 'role', 'roles',
+  'position', 'job', 'career', 'post', 'graduate', 'this', 'that', 'any', 'other', 'similar',
+  'frontend', 'backend', 'fullstack', 'front', 'back', 'end', 'stack', 'web', 'app', 'apps',
+  'excluding', 'including', 'internship', 'internships', 'none', 'plus', 'above', 'below',
+  'number', 'what', 'which', 'enter', 'indicate', 'level', 'amount', 'paid', 'employment',
+  'type', 'here', 'question', 'answer', 'required', 'optional',
+  'combien', 'annees', 'annee', 'ans', 'an', 'avez', 'vous', 'de', 'des', 'du', 'dans', 'en', 'le',
+  'la', 'les', 'experiences', 'professionnelle', 'professionnelles', 'travail', 'developpement',
+  'logiciel', 'logiciels', 'nombre', 'total', 'au', 'moins',
+]);
+export function yearsQuestionSubjects(label) {
+  const toks = stripAccents(String(label || '')).toLowerCase().replace(/(?<![a-z0-9])(?:q|question|field)_(?:[0-9a-f]{6,}|[0-9]+)(?![a-z0-9])/g, ' ').replace(/_/g, ' ').match(/[a-z][a-z0-9+#.]{1,}/g) || [];
+  // Sentence punctuation is not part of a name: "with Java." asks about java, "type here..." is chrome.
+  for (let i = 0; i < toks.length; i++) toks[i] = toks[i].replace(/\.+$/, '');
+  return toks.filter((t) => {
+    if (t.length < 2 || YEARS_GENERIC_EXT.has(t)) return false;
+    if (/^(?:q|question|field)_/.test(t)) return false;
+    if (t.length >= 12 && /^[0-9a-f.]+$/.test(t)) return false;
+    return true;
+  });
+}
+
 export function profileFieldFor(label, profile) {
   // Match against both the raw and accent-folded label so French fields (e.g.
   // "prénom") still hit patterns even where only the unaccented form is listed.
@@ -647,6 +687,8 @@ export function profileFieldFor(label, profile) {
   const wantsBoolean = expectsYesNo(label);
   for (const [rx, field] of PROFILE_PATTERNS) {
     if (wantsQuantity && /Url$/.test(field)) continue;
+    // His total years answer only a GENERIC years question; "years with Drupal" is not his to give.
+    if (field === 'yearsExperience' && yearsQuestionSubjects(label).length) continue;
     // Only scalar profile values are fillable — never stringify an array/object
     // (e.g. workHistory) into a form field.
     if ((rx.test(label) || rx.test(folded)) && profile[field] != null && profile[field] !== '' && typeof profile[field] !== 'object') {

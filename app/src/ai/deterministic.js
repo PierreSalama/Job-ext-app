@@ -156,11 +156,16 @@ const YEARS_GENERIC = new Set([
   // Question chrome. "excluding internships" is not a technology, and neither is a scraped option
   // list ("select experience none 1 year 2 years").
   'excluding', 'including', 'internship', 'internships', 'none', 'plus', 'above', 'below', 'years',
+  // Scraped form chrome: placeholders and field names ride along in the label ("type here...",
+  // "question_14259385004"). Under whole-word matching these no longer hide inside resume words.
+  'type', 'here', 'question', 'answer', 'enter', 'required', 'optional', 'number', 'what', 'which',
 ]);
 
 // The subject terms a years question is actually asking about.
 function yearsSubjects(question) {
-  const toks = String(question || '').toLowerCase().match(/[a-z][a-z0-9+#.]{1,}/g) || [];
+  const toks = String(question || '').toLowerCase().replace(/(?<![a-z0-9])(?:q|question|field)_(?:[0-9a-f]{6,}|[0-9]+)(?![a-z0-9])/g, ' ').match(/[a-z][a-z0-9+#.]{1,}/g) || [];
+  // Sentence punctuation is not part of a name: "with Java." asks about java, "type here..." is chrome.
+  for (let i = 0; i < toks.length; i++) toks[i] = toks[i].replace(/\.+$/, '');
   return toks.filter((t) => {
     if (t.length < 2 || YEARS_GENERIC.has(t)) return false;
     // A FIELD ID IS NOT A SUBJECT. Forms leave their own element names in the scraped label, so
@@ -183,12 +188,18 @@ function subjectSupported(subjects, haystack) {
   // A dotted or suffixed name also matches on its stem, but the stem has to be 3+ characters:
   // "c#" reduced to "c" would match every resume ever written, and no years of C# is the right
   // answer for someone who has not used it.
+  // WHOLE WORDS ONLY. A plain substring test read "java" as supported by a résumé that says
+  // JavaScript, so "how many years of Java" got his three years (live: Pest Share, Nov 2026).
+  // Boundaries are any non-alphanumeric character, so "node.js", "c#" and "react" still match
+  // themselves but never sit inside a longer name.
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\#]/g, '\\$&');
+  const word = (text, t) => new RegExp(`(^|[^a-z0-9])${esc(t)}(?![a-z0-9])`).test(text);
   return subjects.some((t) => {
-    if (hay.includes(t)) return true;
+    if (word(hay, t)) return true;
     const bare = t.replace(/[.\-]/g, '');
-    if (bare.length >= 3 && flat.includes(bare)) return true;
+    if (bare.length >= 3 && word(flat, bare)) return true;
     const stem = t.split(/[.+#]/)[0];
-    return stem.length >= 3 && hay.includes(stem);
+    return stem.length >= 3 && stem !== t && word(hay, stem);
   });
 }
 
