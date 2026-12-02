@@ -37,6 +37,11 @@ try { log = require('../../logger').scope('ai:tools:browser'); } catch { /* usab
 
 const MAX_RESULT = 1800;      // characters of observation a single tool may return
 const MAX_TREE_NODES = 60;    // rows of the accessibility tree per read
+// page_text is the one tool that must be able to read a WHOLE job posting. Postings run 4-10k
+// characters, so a single MAX_RESULT window permanently hid the requirements section and the agent
+// kept refusing to tailor a resume it could not ground. It pages instead of clipping.
+const PAGE_TEXT_WINDOW = 3000; // characters of page text returned per call
+const PAGE_TEXT_MAX = 60000;   // characters of page text available to page through
 
 const clip = (s, n = MAX_RESULT) => {
   const t = String(s == null ? '' : s);
@@ -107,6 +112,22 @@ function uploadRefusal(file) {
     return `refused: ${abs} is outside the folders this agent may upload from`;
   }
   return null;
+}
+
+// One window of a page's text, plus the instruction to fetch the next one. Pure so it can be
+// tested without a browser: the bug this fixes was never in Chrome, it was in the clipping.
+function pageTextWindow(fullText, offset) {
+  const full = String(fullText == null ? '' : fullText);
+  // An offset past the end is a real stop signal, not an error: the agent has read it all.
+  const from = Math.max(0, Math.min(Number.parseInt(offset, 10) || 0, full.length));
+  const chunk = full.slice(from, from + PAGE_TEXT_WINDOW);
+  const next = from + chunk.length;
+  const head = from > 0 ? `(characters ${from}-${next} of ${full.length})
+` : '';
+  if (next >= full.length) return `${head}${chunk}
+…(end of page text)`;
+  return `${head}${chunk}
+…(${full.length - next} more characters, call page_text with offset=${next} to continue)`;
 }
 
 function renderTree(nodes) {
@@ -334,11 +355,15 @@ function makeBrowserTools(opts = {}) {
     },
     {
       name: 'page_text',
-      description: 'Read the visible text of the page. Use it to check what a form said back to you.',
-      args: [],
-      run: async () => {
+      description: 'Read the visible text of the page. Use it to check what a form said back to you, '
+        + 'and to read a long job posting in full. Returns one window of text at a time. If the result '
+        + 'ends with "more characters", call page_text again with the offset it tells you to get the '
+        + 'next window, and repeat until you reach the end. Do NOT conclude a posting is unreadable '
+        + 'because the first window is cut off. Page through it.',
+      args: ['offset'],
+      run: async ({ offset } = {}) => {
         const p = await ensure();
-        return clip(await p.text({ max: MAX_RESULT * 2 }));
+        return pageTextWindow(await p.text({ max: PAGE_TEXT_MAX }), offset);
       },
     },
     {
@@ -367,5 +392,5 @@ function makeBrowserTools(opts = {}) {
 
 module.exports = {
   makeBrowserTools, assertWebUrl, uploadRefusal, allowedUploadRoots, allowUploadRoot,
-  renderTree, clip,
+  renderTree, clip, pageTextWindow, PAGE_TEXT_WINDOW,
 };

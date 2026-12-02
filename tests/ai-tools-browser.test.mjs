@@ -485,3 +485,43 @@ test('a control with neither a box nor a label is refused, not silently missed',
   assert.match(src, /if \(r\.width > 0 && r\.height > 0\) return null;/,
     'a control that HAS a box must still be clicked normally');
 });
+
+// ---- page_text paging (no browser needed) ----------------------------------
+// 2026-10-11: 33 AI-lane runs in 24h, 0 submissions. 23 of the needs_answer blocks said the same
+// thing — "the posting text kept truncating so check_fit could not be run". page_text clipped at
+// MAX_RESULT (1800) and took no arguments, so re-reading a 4-10k posting returned the identical
+// first 1800 characters forever and the agent correctly refused to tailor a résumé it could not
+// ground. These assertions are the regression.
+test('page_text pages through a whole posting instead of clipping forever', () => {
+  const posting = Array.from({ length: 9000 }, (_, i) => String.fromCharCode(97 + (i % 26))).join('');
+  assert.equal(posting.length, 9000);
+
+  const first = bt.pageTextWindow(posting, undefined);
+  assert.match(first, /offset=3000 to continue/, 'the first window must say how to get the next one');
+  assert.ok(first.includes(posting.slice(0, bt.PAGE_TEXT_WINDOW)), 'first window is the head of the page');
+
+  // Walk the offsets the tool itself hands back and reassemble the posting.
+  let seen = '';
+  let offset = 0;
+  const windows = [];
+  for (let i = 0; i < 20; i += 1) {
+    const out = bt.pageTextWindow(posting, offset);
+    windows.push(out);
+    const body = out.replace(/^\(characters [\d-]+ of \d+\)\n/, '').replace(/\n…\(.*\)$/s, '');
+    seen += body;
+    const m = out.match(/offset=(\d+) to continue/);
+    if (!m) break;
+    offset = Number(m[1]);
+  }
+  assert.equal(seen, posting, 'paging must reconstruct the posting exactly — no gaps, no overlap');
+  assert.match(windows[windows.length - 1], /end of page text/, 'the last window must say it is the end');
+  assert.equal(windows.length, 3, '9000 chars at a 3000 window is exactly 3 reads');
+});
+
+test('page_text offsets past the end stop cleanly rather than erroring', () => {
+  assert.match(bt.pageTextWindow('short posting', 99999), /end of page text/);
+  assert.match(bt.pageTextWindow('', 0), /end of page text/);
+  assert.match(bt.pageTextWindow('short posting', -5), /short posting/,
+    'a negative offset must not slice from the tail and hide the top of the posting');
+  assert.match(bt.pageTextWindow('short posting', 'garbage'), /short posting/);
+});

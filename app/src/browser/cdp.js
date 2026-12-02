@@ -322,6 +322,73 @@ function greenhouseEmbedUrl({ href = '', iframes = [], scripts = [] } = {}) {
   return null;
 }
 
+// When a company page carries ?gh_jid= but its Greenhouse embed has not loaded (or loads through a
+// script with no `for=` in it), greenhouseEmbedUrl cannot name the board and the run used to stall
+// on a form it could never reach. Movable Ink, 2026-10-14: movableink.com/job-listing?gh_jid=8237020.
+// The board token is almost always the company's own domain label, so offer those as candidates;
+// the caller confirms each against Greenhouse's public API before navigating, so a wrong guess
+// costs one 404 and never opens the wrong form.
+function greenhouseBoardCandidates(href = '') {
+  let u;
+  try { u = new URL(href); } catch { return []; }
+  const jid = u.searchParams.get('gh_jid') || u.searchParams.get('gh_jid[]');
+  if (!jid || !/^\d+$/.test(jid)) return [];
+  const labels = u.hostname.toLowerCase().split('.').filter(Boolean);
+  const skip = new Set(['www', 'careers', 'jobs', 'job', 'apply', 'boards', 'com', 'ca', 'io', 'co', 'net', 'org', 'ai', 'app']);
+  const out = [];
+  for (const l of labels) if (!skip.has(l) && /^[a-z0-9-]+$/.test(l) && !out.includes(l)) out.push(l);
+  for (const l of [...out]) { const s = l.replace(/-/g, ''); if (s !== l && !out.includes(s)) out.push(s); }
+  return out.slice(0, 3).map((board) => ({ board, jid }));
+}
+
+// Second-tier guesses: the domain label plus a common company suffix. Konrad, 2026-12-01:
+// konrad.com/careers/job/<id>?gh_jid=<id> renders Konrad's own React form (no labelled Location,
+// a Resume button with no reachable file input), and its Greenhouse board is "konradgroup", which
+// the plain domain guess never tries. Because a suffixed name can belong to a different company,
+// a second-tier board only counts when Greenhouse's own record for that job points back to the
+// page's domain (absolute_url), so the wrong employer's form can never be opened.
+const GH_BOARD_SUFFIXES = ['group', 'inc', 'hq', 'careers', 'jobs', 'labs', 'tech', 'technologies'];
+function greenhouseBoardSuffixCandidates(href = '') {
+  const base = greenhouseBoardCandidates(href);
+  if (!base.length) return [];
+  const { jid } = base[0];
+  const out = [];
+  for (const { board } of base.slice(0, 2)) {
+    for (const s of GH_BOARD_SUFFIXES) { const b = board.replace(/-/g, '') + s; if (!out.includes(b)) out.push(b); }
+  }
+  return out.map((board) => ({ board, jid }));
+}
+
+function siteDomain(host = '') {
+  return String(host).toLowerCase().replace(/^www\./, '');
+}
+
+async function resolveGreenhouseBoard(href, fetchImpl = (typeof fetch === 'function' ? fetch : null)) {
+  if (!fetchImpl) return null;
+  const embed = (board, jid) => `https://job-boards.greenhouse.io/embed/job_app?for=${encodeURIComponent(board)}&token=${encodeURIComponent(jid)}`;
+  const api = (board, jid) => `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(board)}/jobs/${encodeURIComponent(jid)}`;
+  for (const { board, jid } of greenhouseBoardCandidates(href)) {
+    try {
+      const r = await fetchImpl(api(board, jid), { signal: AbortSignal.timeout(6000) });
+      if (r && r.ok) return embed(board, jid);
+    } catch { /* try the next candidate */ }
+  }
+  // Tier 2, in parallel (each miss is a fast 404); first confirmed board in list order wins.
+  let pageHost = '';
+  try { pageHost = siteDomain(new URL(href).hostname); } catch { return null; }
+  const tier2 = greenhouseBoardSuffixCandidates(href);
+  const hits = await Promise.all(tier2.map(async ({ board, jid }) => {
+    try {
+      const r = await fetchImpl(api(board, jid), { signal: AbortSignal.timeout(6000) });
+      if (!r || !r.ok || typeof r.json !== 'function') return null;
+      const rec = await r.json();
+      const back = siteDomain(new URL(String(rec && rec.absolute_url || '')).hostname);
+      return back && (back === pageHost || back.endsWith('.' + pageHost) || pageHost.endsWith('.' + back)) ? embed(board, jid) : null;
+    } catch { return null; }
+  }));
+  return hits.find(Boolean) || null;
+}
+
 // ---------------------------------------------------------------------------
 // Page session
 // ---------------------------------------------------------------------------
@@ -397,6 +464,8 @@ async function attachPage(opts = {}) {
       if (target || !mightEmbed || Date.now() > deadline3) break;
       await sleep(400);
     }
+    // Board unknown but the page names a Greenhouse job: confirm a guessed board via the public API.
+    if (!target && waitMs > 0 && /[?&]gh_jid=/i.test(href)) target = await resolveGreenhouseBoard(href).catch(() => null);
     if (waitMs > 0 || target) unwrappedFrom = href;
     if (!target || target === href) return null;
     log.info(`greenhouse embed: opening ${target} directly (was ${href})`);
@@ -907,5 +976,5 @@ async function attachPage(opts = {}) {
 
 module.exports = {
   findChrome, profileDir, setProfileRoot, profileRoot, profileIsInitialised,
-  launchChrome, killChrome, attachPage, greenhouseEmbedUrl, findFreePort, listPages, waitForCdp,
+  launchChrome, killChrome, attachPage, greenhouseEmbedUrl, greenhouseBoardCandidates, greenhouseBoardSuffixCandidates, resolveGreenhouseBoard, findFreePort, listPages, waitForCdp,
 };
