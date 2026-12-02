@@ -968,6 +968,32 @@ const MIGRATIONS = [
     exec('CREATE INDEX IF NOT EXISTS idx_wall_lifts_host_at ON wall_lifts(host, at DESC);');
   },
 
+  // EVERY TAILORED RÉSUMÉ IS KEPT (Pierre, 2 Dec 2026): one row per résumé written for an
+  // application, linked to its job (directly, or through the AI run that wrote it), with the exact
+  // source text and a hash, so he can open later what was actually sent. Deleting the job keeps
+  // the row: the record of what went out is never lost with it.
+  () => {
+    exec(`CREATE TABLE IF NOT EXISTS application_documents (
+            id           TEXT PRIMARY KEY,
+            job_id       TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+            task_id      TEXT,
+            run_id       TEXT,
+            kind         TEXT NOT NULL DEFAULT 'resume',
+            family       TEXT,
+            base_name    TEXT,
+            company      TEXT,
+            pdf_path     TEXT,
+            body_path    TEXT,
+            source_text  TEXT,
+            sha256       TEXT,
+            size_bytes   INTEGER,
+            created_at   TEXT NOT NULL,
+            sent_at      TEXT
+          );`);
+    exec('CREATE INDEX IF NOT EXISTS idx_appdocs_job ON application_documents(job_id, created_at DESC);');
+    exec('CREATE INDEX IF NOT EXISTS idx_appdocs_run ON application_documents(run_id);');
+  },
+
 ];
 
 // SUCCESS-TRUTH quarantine (shared by the migration above and exported for tests).
@@ -5886,6 +5912,151 @@ function aiRunLinkJob(runId, jobId) {
   return true;
 }
 
+// ---- Application documents: every tailored résumé, kept and linked (Pierre, 2 Dec 2026) ----
+const APPDOC_TEXT_CAP = 1024 * 1024;
+const normPath = (p) => String(p || '').replace(/\\/g, '/').toLowerCase();
+
+function appDocRow(r, { withText = false } = {}, jobIdFallback = null) {
+  if (!r) return null;
+  const out = {
+    id: r.id, jobId: r.job_id || jobIdFallback || null, taskId: r.task_id || null, runId: r.run_id || null,
+    kind: r.kind, family: r.family || null, baseName: r.base_name || null, company: r.company || null,
+    pdfPath: r.pdf_path || null, bodyPath: r.body_path || null, sha256: r.sha256 || null,
+    sizeBytes: r.size_bytes == null ? null : r.size_bytes, createdAt: r.created_at, sentAt: r.sent_at || null,
+  };
+  if (withText) out.sourceText = r.source_text == null ? '' : r.source_text;
+  return out;
+}
+
+// The hash is of the PDF that went out when it is on disk, else of the source text.
+function appDocHash(pdfPath, sourceText) {
+  try {
+    if (pdfPath && fs.existsSync(pdfPath) && fs.statSync(pdfPath).size <= 25 * 1024 * 1024) {
+      return crypto.createHash('sha256').update(fs.readFileSync(pdfPath)).digest('hex');
+    }
+  } catch {}
+  return crypto.createHash('sha256').update(String(sourceText || ''), 'utf8').digest('hex');
+}
+
+function appDocAdd({ jobId = null, taskId = null, runId = null, kind = 'resume', family = null, baseName = null,
+  company = null, pdfPath = null, bodyPath = null, sourceText = '', sizeBytes = null, createdAt = null } = {}) {
+  let job = jobId && get('SELECT id FROM jobs WHERE id = ?', [jobId]) ? jobId : null;
+  // Written inside an AI run: the run already knows its job when the ledger linked it.
+  if (!job && runId) {
+    const r = get('SELECT job_id FROM ai_runs WHERE id = ?', [runId]);
+    if (r && r.job_id) job = r.job_id;
+  }
+  const text = String(sourceText == null ? '' : sourceText).slice(0, APPDOC_TEXT_CAP);
+  const id = uid('adoc');
+  run(`INSERT INTO application_documents (id, job_id, task_id, run_id, kind, family, base_name, company,
+         pdf_path, body_path, source_text, sha256, size_bytes, created_at, sent_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      [id, job, taskId || null, runId || null, String(kind || 'resume').slice(0, 40), family || null,
+       baseName ? String(baseName).slice(0, 300) : null, company ? String(company).slice(0, 300) : null,
+       pdfPath || null, bodyPath || null, text, appDocHash(pdfPath, text),
+       Number.isFinite(Number(sizeBytes)) && sizeBytes !== null ? Number(sizeBytes) : null, createdAt || now()]);
+  return appDocRow(get('SELECT * FROM application_documents WHERE id = ?', [id]));
+}
+
+// attach_file put this PDF on a form: the first attach is when it was sent. Returns rows stamped.
+function appDocMarkSent(pdfPath, at = null) {
+  const p = normPath(pdfPath);
+  if (!p) return 0;
+  const r = run(`UPDATE application_documents SET sent_at = ?
+                  WHERE sent_at IS NULL AND REPLACE(LOWER(pdf_path), '\\', '/') = ?`, [at || now(), p]);
+  return r?.changes ?? 0;
+}
+
+// Linked directly, or through an AI run that was linked to this job (also after the résumé was written).
+function appDocsForJob(jobId) {
+  if (!jobId) return [];
+  return all(`SELECT * FROM application_documents
+               WHERE job_id = ?
+                  OR (job_id IS NULL AND run_id IS NOT NULL AND run_id IN (SELECT id FROM ai_runs WHERE job_id = ?))
+               ORDER BY created_at DESC`, [jobId, jobId]).map((r) => appDocRow(r, {}, jobId));
+}
+
+function appDocGet(id, { withText = false } = {}) {
+  return appDocRow(get('SELECT * FROM application_documents WHERE id = ?', [id]), { withText });
+}
+
+// BACKFILL from the per-application folders the by-hand lane and write_resume already leave on disk
+// (<root>/<company-slug>[-role-words]/PierreSalama_X.pdf + its .html or body.html). A folder is
+// linked only to the ONE job it can mean: same employer (spacing and Inc/Ltd/.ca ignored), the jobs
+// he actually applied to first, the role words in the folder name when they match a title, and
+// then the application dated within 3 days of the PDF. Anything still ambiguous stays unlinked.
+// Idempotent: a PDF already recorded is never added twice.
+const BACKFILL_SUFFIX_RE = /(incorporated|inc|ltd|limited|llc|corp|corporation|co|ca|canada|technologies|technology|software|labs|group|hq|io|app)$/;
+function appDocsBackfill(root) {
+  const out = { folders: 0, linked: 0, unmatched: 0, ambiguous: 0, already: 0, details: [] };
+  let entries = [];
+  try { entries = fs.readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()); } catch { return out; }
+  const slug = (s) => String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  const compact = (s) => slug(s).replace(/-/g, '');
+  const byCompany = new Map();
+  const add = (k, j) => { if (!k) return; if (!byCompany.has(k)) byCompany.set(k, new Map()); byCompany.get(k).set(j.id, j); };
+  for (const j of all('SELECT id, title, company, status, submitted_at FROM jobs WHERE company IS NOT NULL AND company <> \'\'')) {
+    const k = compact(j.company);
+    add(k, j);
+    let s = k;
+    for (let i = 0; i < 3 && BACKFILL_SUFFIX_RE.test(s); i++) { s = s.replace(BACKFILL_SUFFIX_RE, ''); if (s.length >= 3) add(s, j); }
+  }
+  const DAY = 86400e3;
+  for (const d of entries) {
+    out.folders += 1;
+    const folder = path.join(root, d.name);
+    const parts = slug(d.name).split('-').filter(Boolean);
+    let jobs = null; let rest = [];
+    for (let n = parts.length; n >= 1 && !jobs; n--) {
+      const k = parts.slice(0, n).join('');
+      if (byCompany.has(k)) { jobs = [...byCompany.get(k).values()]; rest = parts.slice(n); }
+    }
+    if (!jobs) { out.unmatched += 1; out.details.push({ folder: d.name, result: 'no employer' }); continue; }
+    let files = [];
+    try { files = fs.readdirSync(folder); } catch {}
+    const pdf = files.find((f) => /\.pdf$/i.test(f) && !/cover/i.test(f));
+    const html = files.find((f) => /\.html$/i.test(f) && !/cover|render/i.test(f) && f !== 'body.html');
+    const srcFile = files.includes('body.html') ? 'body.html' : html;
+    if (!pdf && !srcFile) { out.unmatched += 1; out.details.push({ folder: d.name, result: 'no résumé file' }); continue; }
+    const pdfPath = pdf ? path.join(folder, pdf) : null;
+    let size = null; let created = null;
+    try { const st = fs.statSync(pdfPath || path.join(folder, srcFile)); size = pdfPath ? st.size : null; created = st.mtime.toISOString(); } catch {}
+    // 1. The applications he actually sent. With none on file, the employer's only job.
+    const sent = jobs.filter((j) => SUBMITTED_PLUS.has(j.status) || j.submitted_at);
+    let cands = sent.length ? sent : jobs;
+    // 2. Role words in the folder name must match the title. When they match none ("devprod-ai",
+    //    "eup"), the folder is for a posting the ledger does not hold, and a date match would link
+    //    it to the wrong application, so it stays unlinked.
+    if (rest.length) {
+      const byWords = cands.filter((j) => { const t = slug(j.title).split('-'); return rest.every((w) => t.includes(w)); });
+      if (!byWords.length) { out.ambiguous += 1; out.details.push({ folder: d.name, result: `no title has "${rest.join(' ')}"` }); continue; }
+      cands = byWords;
+    }
+    // 3. The application dated closest to the PDF, within 3 days.
+    if (cands.length > 1 && created) {
+      const at = Date.parse(created);
+      const near = cands.filter((j) => j.submitted_at && Math.abs(Date.parse(j.submitted_at) - at) <= 3 * DAY);
+      if (near.length) cands = near;
+    }
+    if (cands.length !== 1) { out.ambiguous += 1; out.details.push({ folder: d.name, result: `${cands.length} jobs fit` }); continue; }
+    if (pdfPath && get("SELECT id FROM application_documents WHERE REPLACE(LOWER(pdf_path), char(92), '/') = ?", [normPath(pdfPath)])) {
+      out.already += 1; continue;
+    }
+    let text = '';
+    try { if (srcFile) text = fs.readFileSync(path.join(folder, srcFile), 'utf8'); } catch {}
+    const row = appDocAdd({ jobId: cands[0].id, kind: 'resume', company: cands[0].company, pdfPath,
+      bodyPath: srcFile ? path.join(folder, srcFile) : null, sourceText: text, sizeBytes: size, createdAt: created });
+    // A by-hand application that went in: the résumé in its folder is the one he attached.
+    if (cands[0].submitted_at) {
+      run('UPDATE application_documents SET sent_at = ? WHERE id = ? AND sent_at IS NULL', [cands[0].submitted_at, row.id]);
+    }
+    out.linked += 1;
+    out.details.push({ folder: d.name, result: 'linked', jobId: cands[0].id });
+  }
+  return out;
+}
+
 // Backfill: a finished run with no job that overlaps in time with EXACTLY ONE AI-logged submitted
 // job (tag AI-APPLY) that no other run already claims. Link only - never creates or edits a job,
 // so nothing is double counted. Ambiguous windows stay unlinked.
@@ -7029,7 +7200,8 @@ module.exports = {
   aiLogForJob,
   expireWalledTasks, retireUnanswerableParks, wallLifted, wallHostFamily, wallUp, wallBurst, wallBurstTaskIds, humanRelayActive, wallLiftStats,
   aiLog, aiLogList, aiUsage,
-  aiRunCreate, aiStepAppend, aiRunFinish, aiRunLinkJob, aiRunsBackfillJobLinks, aiRunGet, aiRunSteps, aiRunList,
+  aiRunCreate, aiStepAppend, aiRunFinish, aiRunLinkJob, aiRunsBackfillJobLinks,
+  appDocAdd, appDocMarkSent, appDocsForJob, appDocGet, appDocsBackfill, aiRunGet, aiRunSteps, aiRunList,
   aiBlockCreate, aiBlockList, aiBlockGet, aiBlockResolve, aiBlockDismiss, codeHoldCreate, codeHoldCreateDryRun, codeHoldGet, codeHoldByBlock, codeHoldList, codeHoldClaim, codeHoldFinish, codeHoldExpireForProfile, codeHoldSweep, aiBlockCounts,
   exportAll, importAll, bulkImportApplications, wipeAllData,
   emailUpsert, emailsForJob, emailSuggestionsForJob, setEmailMatch, listEmails, emailStats, emailCursor, setEmailCursor, jobsForMatching, findJobByThread, gmailStatusFromCategory, reprocessEmails, elevateJobFromEmail, findJobByUrl,

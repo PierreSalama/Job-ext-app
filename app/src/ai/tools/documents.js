@@ -155,6 +155,11 @@ function makeDocumentTools(opts = {}) {
     // () => fact base (resume/fact-gate.js buildFactBase). When given, write_resume refuses any
     // résumé that names a skill, number, employer or title outside his facts.
     facts = null,
+    // (doc) => void. Called once per résumé rendered, so it is kept and linked to its application
+    // (db.appDocAdd). A failure here never fails the résumé.
+    record = null,
+    // Injectable for tests; the real one prints with Chrome.
+    render = renderPdf,
   } = opts;
 
   const folderFor = (company) => path.join(root, slugify(company));
@@ -229,8 +234,12 @@ function makeDocumentTools(opts = {}) {
 
         fs.writeFileSync(bodyPath, String(bodyHtml), 'utf8');
         fs.writeFileSync(renderPath, resumeHead(template) + String(bodyHtml), 'utf8');
-        const size = await renderPdf(renderPath, pdfPath);
+        const size = await render(renderPath, pdfPath);
         log.info(`résumé rendered for ${company}: ${pdfPath} (${size} bytes)`);
+        if (typeof record === 'function') {
+          try { record({ kind: 'resume', company: String(company), pdfPath, bodyPath, sourceText: String(bodyHtml), sizeBytes: size }); }
+          catch (e) { log.warn(`résumé for ${company} rendered but not recorded: ${e.message}`); }
+        }
         return `résumé written and rendered: ${pdfPath} (${size} bytes). Attach THIS path.`;
       },
     },

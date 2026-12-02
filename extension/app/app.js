@@ -1747,6 +1747,8 @@ route(/^\/applications\/(?<id>.+)$/, async ({ id }) => {
   }
   const events = isNew ? [] : ((await api('/events?jobId=' + encodeURIComponent(id)).catch(() => ({ items: [] }))).items || []);
   const emailData = isNew ? { matched: [], suggested: [] } : (await api('/emails?jobId=' + encodeURIComponent(id)).catch(() => ({ matched: [], suggested: [] })));
+  // Every tailored résumé written for this application, with what went out (application_documents).
+  const sentDocs = isNew ? [] : ((await api('/jobs/' + encodeURIComponent(id) + '/documents').catch(() => ({ items: [] }))).items || []);
   const j = job || {};
 
   // Deep-link a synced email back to the real message in the user's Gmail. rfc822msgid: searches by
@@ -1843,6 +1845,23 @@ route(/^\/applications\/(?<id>.+)$/, async ({ id }) => {
           </div>
         </section>` : ''}
 
+        ${sentDocs.length ? `<section class="section" id="sent-docs">
+          <header class="section-header"><div><div class="section-eyebrow">Sent</div><h2 class="section-title">Résumés sent</h2>
+            <div class="form-hint">The exact résumé written for this application, kept as it went out.</div></div></header>
+          <div class="section-body">
+            ${sentDocs.map((d, i) => `<div data-sent-doc="${esc(d.id)}" style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:8px 0;${i ? 'border-top:1px solid var(--line, rgba(255,255,255,.08));' : ''}">
+              <div style="flex:1 1 220px;min-width:0">
+                <div style="overflow-wrap:anywhere"><strong>${esc(d.pdfPath ? d.pdfPath.split(/[\\/]/).pop() : 'Tailored résumé (text)')}</strong></div>
+                <div class="muted" style="font-size:12px">${d.family ? esc(d.family.toUpperCase()) + ' · ' : ''}${d.baseName ? 'from ' + esc(d.baseName) + ' · ' : ''}${d.sentAt ? 'sent ' + esc(fmtRel(d.sentAt)) : 'written ' + esc(fmtRel(d.createdAt)) + ', not attached yet'}${d.sizeBytes ? ' · ' + fmtBytes(d.sizeBytes) : ''}</div>
+              </div>
+              <div style="display:flex;gap:6px;flex:0 0 auto">
+                <button class="btn small" data-sent-text="${esc(d.id)}">View text</button>
+                ${d.pdfPath ? `<button class="btn small" data-sent-pdf="${esc(d.id)}">Download PDF</button>` : ''}
+              </div>
+            </div>`).join('')}
+          </div>
+        </section>` : ''}
+
         ${answersRows ? `<section class="section">
           <header class="section-header"><div><div class="section-eyebrow">Captured</div><h2 class="section-title">Form answers</h2></div></header>
           ${answersRows}
@@ -1934,6 +1953,24 @@ route(/^\/applications\/(?<id>.+)$/, async ({ id }) => {
       try { await fn(); } catch (e) { errToast(e); }
       btn.disabled = false; btn.textContent = orig;
     };
+    v.querySelectorAll('[data-sent-text]').forEach((btn) => btn.addEventListener('click', () => aiBusy(btn, async () => {
+      const r = await api('/application-documents/' + encodeURIComponent(btn.dataset.sentText) + '?text=1');
+      const d = r.document || {};
+      const name = d.pdfPath ? d.pdfPath.split(/[\\/]/).pop().replace(/\.pdf$/i, '') : `resume-${(j.company || 'job').replace(/\W+/g, '-')}`;
+      // Kept as HTML (what was rendered); shown as the words a recruiter read.
+      let shown = d.sourceText || '';
+      if (/<[a-z!][\s\S]*>/i.test(shown)) {
+        const dom = new DOMParser().parseFromString(shown, 'text/html');
+        dom.querySelectorAll('style,script,head').forEach((n) => n.remove());
+        shown = (dom.body ? dom.body.innerText || dom.body.textContent : '').replace(/\n{3,}/g, '\n\n').trim();
+      }
+      textModal('Résumé sent', shown || '(no text kept)', { downloadName: name + '.txt' });
+    })));
+    v.querySelectorAll('[data-sent-pdf]').forEach((btn) => btn.addEventListener('click', () => aiBusy(btn, async () => {
+      const res = await api('/application-documents/' + encodeURIComponent(btn.dataset.sentPdf) + '?raw=1', { raw: true, timeoutMs: 30000 });
+      const d = sentDocs.find((x) => x.id === btn.dataset.sentPdf) || {};
+      downloadBlob(await res.blob(), d.pdfPath ? d.pdfPath.split(/[\\/]/).pop() : 'resume.pdf');
+    })));
     v.querySelectorAll('[data-ai]').forEach((btn) => btn.addEventListener('click', () => aiBusy(btn, async () => {
       const kind = btn.dataset.ai;
       if (kind === 'fit') {

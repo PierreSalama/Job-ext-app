@@ -211,6 +211,47 @@ async function notifyCodeReady(b) {
 
 // Starts a run and returns as soon as it HAS an id — the caller must not wait for the agent to
 // finish, which can take many minutes. Progress arrives over SSE.
+// ---- Résumé tracking (application_documents, Pierre 2 Dec 2026) ----
+function jobForGoal(goal) {
+  const m = String(goal || '').match(/https?:\/\/[^\s<>"')\]]+/);
+  if (!m) return null;
+  try { return db.findJobByUrl(m[0].replace(/[.,;:!?]+$/, '')) || null; } catch { return null; }
+}
+
+function linkRunToJob(runId, job) {
+  if (!runId || !job) return;
+  try { db.aiRunLinkJob(runId, job.id); } catch (e) { log.warn(`run ${runId} not linked to its job: ${e.message}`); }
+}
+
+function recordResume(doc, job, rec) {
+  let family = null; let baseName = null;
+  if (job) {
+    try {
+      const picked = require('../resume/base-picker').familyBase(db, job, db.getSettings());
+      family = picked.family || null;
+      baseName = picked.doc ? picked.doc.name : null;
+    } catch { /* tracking never blocks a résumé */ }
+  }
+  return db.appDocAdd({ ...doc, jobId: job ? job.id : null, runId: rec ? rec.runId : null, family, baseName });
+}
+
+// The first time a tracked PDF is put on a form, it counts as sent.
+function markSentOnAttach(list) {
+  return list.map((t) => {
+    if (!t || t.name !== 'attach_file' || typeof t.run !== 'function') return t;
+    const inner = t.run;
+    return {
+      ...t,
+      run: async (args = {}) => {
+        const out = await inner(args);
+        try { if (args.file && /^attached\b/.test(String(out))) db.appDocMarkSent(String(args.file)); }
+        catch (e) { log.warn(`attach of ${args.file} not stamped as sent: ${e.message}`); }
+        return out;
+      },
+    };
+  });
+}
+
 async function start({
   profileId = '', autonomy = 'prepare', goal = '', limits = {},
   toolset = 'sandbox', headless = false, tools = null, deps = {},
@@ -241,6 +282,9 @@ async function start({
   // crashes or is stopped. A leaked Chrome would hold the profile lock and block the next run.
   let belt = null;
   let toolList = tools;
+  // The posting this run is for, from the first url in the goal, so the run and every résumé it
+  // writes are linked to that job from the first step rather than only once an application is logged.
+  const goalJob = jobForGoal(goal);
   if (!toolList) {
     const openBelt = () => {
       belt = makeBrowserTools({ profileId: key || 'default', port: portFor(key), headless });
@@ -256,7 +300,11 @@ async function start({
         ...makeJatTools({ profileId: key || null, peers: makePeers(), getRunId: () => (rec ? rec.runId : null) }).tools,
         // The fact gate rides on write_resume: a tailored résumé that claims anything outside his
         // facts is refused, so the agent rewrites it instead of attaching it.
-        ...makeDocumentTools({ facts: () => factGate.loadFactSources(db, { authoredPath: AUTHORED_TEMPLATE }).facts }).tools,
+        // Every résumé it renders is kept and linked to this application (application_documents).
+        ...makeDocumentTools({
+          facts: () => factGate.loadFactSources(db, { authoredPath: AUTHORED_TEMPLATE }).facts,
+          record: (d) => recordResume(d, goalJob, rec),
+        }).tools,
         // Escalation last so it can reach the live page for the auto-submit branch, and so the
         // autonomy mode chosen for THIS run is what `submit` obeys.
         ...makeEscalateTools({
@@ -291,6 +339,8 @@ async function start({
       toolList = wrapTools(toolList, policy, {
         onRefusal: (tool, reason) => emit('ai-apply.refusal', { profileId: key, tool, reason }),
       });
+      // A PDF that attach_file puts on the form is stamped as sent (application_documents).
+      toolList = markSentOnAttach(toolList);
     } else if (toolset === 'browser') {
       toolList = openBelt();
     } else {
@@ -342,7 +392,7 @@ async function start({
     deps,
     onStep: (step, runId) => {
       rec.steps++;
-      if (!rec.runId && runId) { rec.runId = runId; resolveId(runId); }
+      if (!rec.runId && runId) { rec.runId = runId; resolveId(runId); linkRunToJob(runId, goalJob); }
       emit('ai-apply.step', { profileId: key, runId: rec.runId, step });
     },
   }).then((result) => {
@@ -395,4 +445,5 @@ function _reset() { active.clear(); }
 module.exports = {
   start, stop, isRunning, activeRuns, getActive, setEmitter, _reset, DEMO_GOAL, APPLY_RULES,
   _portFor: portFor,
+  _tracking: { jobForGoal, linkRunToJob, recordResume, markSentOnAttach },
 };

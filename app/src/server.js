@@ -2061,6 +2061,37 @@ async function handle(req, res, parsed) {
     }
     return sendJson(res, 200, { ok: true, document: doc });
   }
+  // ---- résumés sent with an application (application_documents) ----
+  if (req.method === 'GET' && (jm = m(/^\/jobs\/([^/]+)\/documents$/))) {
+    return sendJson(res, 200, { ok: true, items: db.appDocsForJob(jm[1]) });
+  }
+  if (req.method === 'POST' && pathname === '/application-documents/backfill') {
+    const body = await readJson(req);
+    const root = String(body.root || resumeDocs.APPLICATIONS_ROOT);
+    const r = db.appDocsBackfill(root);
+    return sendJson(res, 200, { ok: true, root, ...r });
+  }
+  if (req.method === 'GET' && (jm = m(/^\/application-documents\/([^/]+)$/))) {
+    const withText = parsed.searchParams.get('text') === '1';
+    const doc = db.appDocGet(jm[1], { withText });
+    if (!doc) return sendJson(res, 404, { ok: false, error: 'not found' });
+    if (parsed.searchParams.get('raw') === '1') {
+      // Only a PDF this ledger recorded, and only inside the folders résumés are written to.
+      const real = doc.pdfPath ? path.resolve(doc.pdfPath) : '';
+      const roots = [resumeDocs.APPLICATIONS_ROOT, opts.userDataDir].filter(Boolean).map((r) => path.resolve(r).toLowerCase());
+      const inside = real && roots.some((r) => real.toLowerCase().startsWith(r + path.sep));
+      if (!real || !/\.pdf$/i.test(real) || !inside) return sendJson(res, 403, { ok: false, error: 'access denied' });
+      try {
+        const buf = fs.readFileSync(real);
+        res.writeHead(200, {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="${encodeURIComponent(path.basename(real))}"`,
+        });
+        return res.end(buf);
+      } catch { return sendJson(res, 410, { ok: false, error: 'file missing on disk' }); }
+    }
+    return sendJson(res, 200, { ok: true, document: doc });
+  }
   if (req.method === 'POST' && pathname === '/documents') {
     const body = await readJson(req);
     if (!body.name || !body.dataBase64) return sendJson(res, 400, { ok: false, error: 'name + dataBase64 required' });
@@ -3013,7 +3044,17 @@ async function handle(req, res, parsed) {
     if (ctx.body.jobId) {
       db.recordEvent({ jobId: ctx.body.jobId, type: 'resume_tailored', source: 'ai', summary: `Tailored from ${ctx.resume?.name || 'resume'}` });
     }
-    return sendJson(res, 200, { ok: true, text: r.text, provider: r.provider, base: ctx.resume?.name || null });
+    // Kept and linked to the job, so it can be opened later from the application view.
+    let documentId = null;
+    if (ctx.body.jobId) {
+      try {
+        documentId = db.appDocAdd({
+          jobId: ctx.body.jobId, kind: 'resume', family: ctx.job ? roleFamily(ctx.job.title) : null,
+          baseName: ctx.resume?.name || null, company: ctx.job?.company || null, sourceText: r.text,
+        }).id;
+      } catch (e) { log.warn(`tailored résumé not recorded: ${e.message}`); }
+    }
+    return sendJson(res, 200, { ok: true, text: r.text, provider: r.provider, base: ctx.resume?.name || null, documentId });
   }
   if (req.method === 'POST' && pathname === '/ai/answer-question') {
     const body = await readJson(req);
