@@ -17,7 +17,7 @@ const path = require('path');
 const db = require('./db');
 const safety = require('./safety');
 const workdayGate = require('./workday-gate');
-const { isNonAttemptSkip } = require('./apply-outcome');
+const { isNonAttemptSkip, isWallOnlyAttempt } = require('./apply-outcome');
 const watchlist = require('./watchlist');
 const salary = require('./salary');
 const payEstimate = require('./pay-estimate');
@@ -2277,6 +2277,15 @@ async function handle(req, res, parsed) {
     if (isNonAttemptSkip(body.state, body.lastError)) {
       try { db.downgradePlatformTouch(jm[1]); } catch {}
     }
+    // WALL-ONLY REFUND (Pierre, 2 Dec 2026): a run that met only the Cloudflare check never saw a
+    // form, so its charge becomes a page view and the hour's slot is free for the run after the lift.
+    // Only this run's charge is refunded (the latest one), and only when its transcript shows no form.
+    try {
+      const after = db.queueGet(jm[1]);
+      if (isWallOnlyAttempt({ state: body.state, lastError: body.lastError, botChallenge: body.botChallenge, transcript: after && after.transcript })) {
+        db.downgradeLatestPlatformTouch(jm[1]);
+      }
+    } catch {}
     // LinkedIn Easy Apply daily cap hit (executor reports `easyapply-limit …`): set the
     // cooldown + learn the observed threshold, so queueNext pivots to external jobs.
     if (typeof body.lastError === 'string' && /^easyapply-limit/.test(body.lastError)) {

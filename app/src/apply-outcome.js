@@ -48,4 +48,34 @@ function isNonAttemptSkip(state, lastError) {
   return NON_ATTEMPT_SKIP_RX.test(String(lastError || ''));
 }
 
-module.exports = { NON_ATTEMPT_SKIP_RX, isNonAttemptSkip };
+
+// WALL-ONLY ATTEMPT (Pierre, 2 Dec 2026: "Don't count CF hits"). An Indeed dispatch that opened the
+// page and met nothing but the Cloudflare human check never saw an application form. Charging it as
+// the hour's one application meant that after Pierre cleared the wall, the burst had no slot left:
+// 3 lifts on 2 Dec, 0 attempted. It is reclassified to a page view ('visit'), exactly like the
+// non-attempt refund above. Visits still count toward the spacing floor, so no limit is loosened.
+//
+// Two shapes end a walled run:
+//   - the live extension parks it: state 'awaiting_review', last_error 'pile: Cloudflare check ...'
+//   - the repo executor defers it: state 'queued' with a botChallenge report.
+// Either way it refunds ONLY when this run's transcript shows no contact with a form. A wall that
+// came up after a form was shown (or after the human cleared it and the run went on) stays charged.
+const WALL_PILE_RX = /^pile: cloudflare/i;
+const FORM_CONTACT_RX = /sees apply form|haveForm=true|trace:field |trace:scan fillable=[1-9]|cleared after human verification|clicking "(submit|send|apply|review)/i;
+const RUN_START_RX = /executor started in tab|apply tab \S+ opened/i;
+const entryText = (e) => (typeof e === 'string' ? e : [e && e.note, e && e.text, e && e.msg].filter(Boolean).join(' '));
+
+function isWallOnlyAttempt({ state, lastError, botChallenge, transcript } = {}) {
+  const st = String(state || '').toLowerCase();
+  const walled = (st === 'awaiting_review' && WALL_PILE_RX.test(String(lastError || '')))
+    || (st === 'queued' && !!botChallenge && typeof botChallenge === 'object');
+  if (!walled) return false;
+  const t = Array.isArray(transcript) ? transcript : [];
+  let start = -1;
+  t.forEach((e, i) => { if (RUN_START_RX.test(entryText(e))) start = i; });
+  // No run marker at all means we cannot tell which session this was: stay charged.
+  if (start < 0) return false;
+  return !t.slice(start).some((e) => FORM_CONTACT_RX.test(entryText(e)));
+}
+
+module.exports = { NON_ATTEMPT_SKIP_RX, isNonAttemptSkip, isWallOnlyAttempt, FORM_CONTACT_RX };

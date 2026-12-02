@@ -5476,6 +5476,17 @@ function downgradePlatformTouch(ref) {
   return n;
 }
 
+// Refund ONE charge: the most recent 'apply' row for this task. Used by the wall-only refund, which
+// must not also hand back an earlier, real session of the same task.
+function downgradeLatestPlatformTouch(ref) {
+  const r = String(ref || '');
+  if (!r) return 0;
+  const row = get("SELECT id FROM platform_touches WHERE ref = ? AND kind = 'apply' ORDER BY at DESC, id DESC LIMIT 1", [r]);
+  if (!row) return 0;
+  run("UPDATE platform_touches SET kind = 'visit' WHERE id = ?", [row.id]);
+  return 1;
+}
+
 // Rolling counts the governor decides on. Both windows in one pass so a decision can never be made
 // against two different "nows".
 function platformTouchCounts(platform, now = Date.now()) {
@@ -7211,7 +7222,7 @@ module.exports = {
   queueList, queueGet, queueHistory, queueBreakdown, jobUrlsForAtsHarvest, summarizeRun, queueRunSummary, queueLive, queueAdd, queuePatch, queueDelete, queueRunStats, queueParkedQuestions, queueNeedsYou, queueRetryParked, retryStaleQueue, reconcileStaleRunning, reclaimDeadParks, reconcileFalseSubmits, quarantineUntrustworthyDone, recoverRaceLostSubmissions, recoverVerifiedEvidenceFromTranscript, creditRaceLostBacklog, isTrustworthyEvidence, saveIntakeAnswer,
   classifyQueueFailure, taskSiteKey, queueActiveSiteKeys, lastStartBySiteKey,
   setEasyApplyCooldown, easyApplyCooledDown, easyApplySupplyExhausted, predictedExternalLinkedIn, easyApplyStatus, easyApplyEligible, easyApplySubmitted24h,
-  recordPlatformTouch, downgradePlatformTouch, platformTouchCounts, lastPlatformTouchAt, lastPlatformApplyAt, prunePlatformTouches,
+  recordPlatformTouch, downgradePlatformTouch, downgradeLatestPlatformTouch, platformTouchCounts, lastPlatformTouchAt, lastPlatformApplyAt, prunePlatformTouches,
   triageRecord, triageUnreviewed, triagePendingEscalations, triageCoverage,
   applyTriageVerdicts, triageOrphans, selfEmailAddresses,
   setSignedOut, clearSignedOut, isSignedOut, signedOutStatus, signedOutEligible,
