@@ -1,7 +1,8 @@
 'use strict';
 // THE RESUME BLOCK LIBRARY (plan v2, chunk C). Every line a tailored résumé may use, written ONCE
-// from Pierre's career export (D:\People\Friends and Family\Pierre\career-export, 2026-12-02) and
-// nothing else. The assembler only reorders and selects these blocks; it never writes new claims.
+// from Pierre's career export (D:\People\Friends and Family\Pierre\my personal backup\important\
+// career-export, 2026-12-02; read-only archive C:\Users\pierr\.claude\career-export-archive\2026-12-02)
+// and nothing else. The assembler only reorders and selects these blocks; it never writes new claims.
 //
 // Rules this file follows (Pierre via the coordinator, 2 Dec 2026):
 //   - Honest about AI: code since 2026-04 was written by AI agents under his direction, so the
