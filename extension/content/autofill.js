@@ -1092,6 +1092,21 @@ export function setNativeValue(el, value) { setValueRaw(el, value, true); }
 // if it did not, fall back to a real click (on the styled <label> when the input itself is the
 // 0×0 / opacity:0 box many ATSs render — the same shape isControlOrLabelVisible exists for).
 export function setNativeChecked(el, checked = true) {
+  // 1) A REAL CLICK FIRST (2 Dec 2026). React drives onChange for radios and checkboxes from the
+  //    CLICK event, never from 'change'. The setter path below makes the DOM read "checked" while
+  //    React's state stays unset, so this function used to return true, Indeed's form still held
+  //    the group as unanswered, and the next re-render blanked it: task_dce8d039 answered "legally
+  //    authorized to work" = Yes again and again and Continue never moved. A native click toggles
+  //    the box AND fires click/input/change, so it commits for React and plain forms alike. A radio
+  //    is clicked even when the DOM already reads checked (an earlier setter write leaves exactly
+  //    that state, and the click is what lets React see it); a checkbox only when it must flip.
+  if (!el.disabled) {
+    const isRadio = el.type === 'radio';
+    if (isRadio ? checked : el.checked !== checked) {
+      try { el.click(); } catch {}
+      if (el.checked === checked) return true;
+    }
+  }
   try {
     const proto = Object.getPrototypeOf(el);
     const setter = Object.getOwnPropertyDescriptor(proto, 'checked')?.set
