@@ -19,10 +19,13 @@ const FILL_MIN = 0.95, FILL_MAX = 0.995, FILL_AIM = 0.975, FONT_MIN = 8.9, FONT_
 
 const of = (kind, family) => BLOCKS.filter((b) => b.kind === kind && b.families.includes(family));
 
+// A keyword counts only as a whole word or phrase: 'ip' must not match "description", nor 'api' "rapid".
+const kwHit = (text, k) => new RegExp(`(^|[^a-z0-9])${k.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(?![a-z0-9])`).test(text);
+
 function rankBullets(family, jobText = '') {
   const t = String(jobText || '').toLowerCase();
   return of('bullet', family).filter((b) => b.role === 'tacel').map((b) => {
-    const hits = (b.kw || []).filter((k) => t.includes(k)).length;
+    const hits = (b.kw || []).filter((k) => kwHit(t, k)).length;
     return { b, score: (b.priority || 0) + hits * 6 };
   }).sort((x, y) => y.score - x.score).map((x) => x.b);
 }
@@ -115,4 +118,4 @@ async function fit(family, measure, { jobText = '', ldt = true } = {}) {
   return { doc, layout: { fill, fontPt: font, bulletCount: n } };
 }
 
-module.exports = { build, fit, rankBullets, FAMILIES, PAGE, FILL_MIN, FILL_MAX, FILL_AIM };
+module.exports = { build, fit, rankBullets, kwHit, FAMILIES, PAGE, FILL_MIN, FILL_MAX, FILL_AIM };

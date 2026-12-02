@@ -516,6 +516,22 @@ function contextMenu(e, items) {
   }, 0);
 }
 
+// Plain-text account of a library résumé: fit score, every writing check, and why each block is in it.
+function libraryReport(r) {
+  const lines = [];
+  lines.push(`Fit score: ${r.fitScore == null ? 'n/a (no recognisable keywords in the posting)' : Math.round(r.fitScore) + '%'}${r.track ? ` · ${String(r.track).toUpperCase()} track` : ''}`);
+  if (r.layout && r.layout.fill != null) lines.push(`Page: ${r.layout.pages == null ? '?' : r.layout.pages} page(s), ${(r.layout.fill * 100).toFixed(1)}% full, ${r.layout.fontPt}pt`);
+  if (r.checklist) {
+    lines.push('', `Writing checks${r.standardsVersion ? ' v' + r.standardsVersion : ''}: ${r.checklist.filter((c) => c.pass).length}/${r.checklist.length} pass`);
+    for (const c of r.checklist) lines.push(`  ${c.pass ? '✓' : '✗'} ${c.title || c.id}${c.pass ? '' : ' - ' + (c.problems || []).join('; ')}`);
+  }
+  if (r.problems && r.problems.length) { lines.push('', 'Not usable yet because:'); for (const p of r.problems) lines.push('  - ' + p); }
+  if (r.notSaved) lines.push('', 'Not saved: ' + r.notSaved);
+  if (r.blocks) { lines.push('', 'Blocks picked:'); for (const b of r.blocks) lines.push(`  - ${b.id}: ${b.reason}`); }
+  if (r.missing && r.missing.length) lines.push('', 'Posting keywords no block covers: ' + r.missing.join(', '));
+  return lines.join('\n');
+}
+
 function textModal(title, text, opts = {}) {
   const m = el(`<div class="modal">
     <div class="modal-head"><h3 class="modal-title"></h3><button class="toast-x" data-close aria-label="Close">×</button></div>
@@ -1852,10 +1868,11 @@ route(/^\/applications\/(?<id>.+)$/, async ({ id }) => {
             ${sentDocs.map((d, i) => `<div data-sent-doc="${esc(d.id)}" style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:8px 0;${i ? 'border-top:1px solid var(--line, rgba(255,255,255,.08));' : ''}">
               <div style="flex:1 1 220px;min-width:0">
                 <div style="overflow-wrap:anywhere"><strong>${esc(d.pdfPath ? d.pdfPath.split(/[\\/]/).pop() : 'Tailored résumé (text)')}</strong></div>
-                <div class="muted" style="font-size:12px">${d.family ? esc(d.family.toUpperCase()) + ' · ' : ''}${d.baseName ? 'from ' + esc(d.baseName) + ' · ' : ''}${d.sentAt ? 'sent ' + esc(fmtRel(d.sentAt)) : 'written ' + esc(fmtRel(d.createdAt)) + ', not attached yet'}${d.sizeBytes ? ' · ' + fmtBytes(d.sizeBytes) : ''}</div>
+                <div class="muted" style="font-size:12px">${d.family ? esc(d.family.toUpperCase()) + ' · ' : ''}${d.baseName ? 'from ' + esc(d.baseName) + ' · ' : ''}${d.sentAt ? 'sent ' + esc(fmtRel(d.sentAt)) : 'written ' + esc(fmtRel(d.createdAt)) + ', not attached yet'}${d.sizeBytes ? ' · ' + fmtBytes(d.sizeBytes) : ''}${d.fitScore != null ? ' · fit ' + esc(String(Math.round(d.fitScore))) + '%' : ''}${d.checklist ? ' · checks ' + d.checklist.filter((c) => c.pass).length + '/' + d.checklist.length : ''}</div>
               </div>
               <div style="display:flex;gap:6px;flex:0 0 auto">
                 <button class="btn small" data-sent-text="${esc(d.id)}">View text</button>
+                ${d.checklist || d.blocks ? `<button class="btn small" data-sent-checks="${esc(d.id)}">Checklist</button>` : ''}
                 ${d.pdfPath ? `<button class="btn small" data-sent-pdf="${esc(d.id)}">Download PDF</button>` : ''}
               </div>
             </div>`).join('')}
@@ -1892,6 +1909,7 @@ route(/^\/applications\/(?<id>.+)$/, async ({ id }) => {
             <button class="btn small" data-ai="summarize">Summarize</button>
             <button class="btn small" data-ai="cover">Cover letter</button>
             <button class="btn small" data-ai="tailor">Tailor resume</button>
+            <button class="btn small" data-ai="library" title="One-page résumé from the approved block library, with fit score and every writing check. Preview only.">Library résumé</button>
             <button class="btn small" data-ai="followup">Follow-up draft</button>
             <button class="btn small" data-ai="queue">Queue auto-apply</button>
           </div>
@@ -1966,6 +1984,10 @@ route(/^\/applications\/(?<id>.+)$/, async ({ id }) => {
       }
       textModal('Résumé sent', shown || '(no text kept)', { downloadName: name + '.txt' });
     })));
+    v.querySelectorAll('[data-sent-checks]').forEach((btn) => btn.addEventListener('click', () => {
+      const d = sentDocs.find((x) => x.id === btn.dataset.sentChecks) || {};
+      textModal('Why this résumé looks this way', libraryReport({ ...d, track: d.family }));
+    }));
     v.querySelectorAll('[data-sent-pdf]').forEach((btn) => btn.addEventListener('click', () => aiBusy(btn, async () => {
       const res = await api('/application-documents/' + encodeURIComponent(btn.dataset.sentPdf) + '?raw=1', { raw: true, timeoutMs: 30000 });
       const d = sentDocs.find((x) => x.id === btn.dataset.sentPdf) || {};
@@ -1986,6 +2008,11 @@ route(/^\/applications\/(?<id>.+)$/, async ({ id }) => {
       } else if (kind === 'tailor') {
         const r = await api('/ai/tailor-resume', { method: 'POST', body: { jobId: id }, timeoutMs: 300000 });
         textModal('Tailored resume', r.text, { downloadName: `resume-${(j.company || 'job').replace(/\W+/g, '-')}.txt` });
+      } else if (kind === 'library') {
+        const r = await api('/resume/library/tailor', { method: 'POST', body: { jobId: id }, timeoutMs: 180000 });
+        textModal(r.usable ? 'Library résumé (passes every check)' : 'Library résumé (preview, not usable yet)',
+          libraryReport(r) + '\n\n---- RÉSUMÉ TEXT ----\n' + (r.text || ''),
+          { downloadName: `library-resume-${(j.company || 'job').replace(/\W+/g, '-')}.txt` });
       } else if (kind === 'followup') {
         const r = await api('/ai/follow-up', { method: 'POST', body: { jobId: id }, timeoutMs: 180000 });
         textModal('Follow-up email', r.text);

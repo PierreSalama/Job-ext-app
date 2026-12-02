@@ -994,6 +994,16 @@ const MIGRATIONS = [
     exec('CREATE INDEX IF NOT EXISTS idx_appdocs_run ON application_documents(run_id);');
   },
 
+  // WHY EACH RÉSUMÉ LOOKS THE WAY IT DOES (plan v2 chunk D, 2 Dec 2026): the library assembler
+  // records its fit score, every block it picked with the reason, the writing-standards checklist
+  // and the standards version, so the "Résumés sent" view can show them next to the PDF.
+  () => {
+    const cols = new Set(all('PRAGMA table_info(application_documents)').map((c) => c.name));
+    for (const [name, type] of [['fit_score', 'REAL'], ['blocks_json', 'TEXT'], ['checklist_json', 'TEXT'], ['standards_version', 'TEXT']]) {
+      if (!cols.has(name)) exec(`ALTER TABLE application_documents ADD COLUMN ${name} ${type}`);
+    }
+  },
+
 ];
 
 // SUCCESS-TRUTH quarantine (shared by the migration above and exported for tests).
@@ -5916,6 +5926,8 @@ function aiRunLinkJob(runId, jobId) {
 const APPDOC_TEXT_CAP = 1024 * 1024;
 const normPath = (p) => String(p || '').replace(/\\/g, '/').toLowerCase();
 
+const appDocJson = (s) => { if (!s) return null; try { return JSON.parse(s); } catch { return null; } };
+
 function appDocRow(r, { withText = false } = {}, jobIdFallback = null) {
   if (!r) return null;
   const out = {
@@ -5923,6 +5935,8 @@ function appDocRow(r, { withText = false } = {}, jobIdFallback = null) {
     kind: r.kind, family: r.family || null, baseName: r.base_name || null, company: r.company || null,
     pdfPath: r.pdf_path || null, bodyPath: r.body_path || null, sha256: r.sha256 || null,
     sizeBytes: r.size_bytes == null ? null : r.size_bytes, createdAt: r.created_at, sentAt: r.sent_at || null,
+    fitScore: r.fit_score == null ? null : r.fit_score, blocks: appDocJson(r.blocks_json), checklist: appDocJson(r.checklist_json),
+    standardsVersion: r.standards_version || null,
   };
   if (withText) out.sourceText = r.source_text == null ? '' : r.source_text;
   return out;
@@ -5939,7 +5953,8 @@ function appDocHash(pdfPath, sourceText) {
 }
 
 function appDocAdd({ jobId = null, taskId = null, runId = null, kind = 'resume', family = null, baseName = null,
-  company = null, pdfPath = null, bodyPath = null, sourceText = '', sizeBytes = null, createdAt = null } = {}) {
+  company = null, pdfPath = null, bodyPath = null, sourceText = '', sizeBytes = null, createdAt = null,
+  fitScore = null, blocks = null, checklist = null, standardsVersion = null } = {}) {
   let job = jobId && get('SELECT id FROM jobs WHERE id = ?', [jobId]) ? jobId : null;
   // Written inside an AI run: the run already knows its job when the ledger linked it.
   if (!job && runId) {
@@ -5949,12 +5964,16 @@ function appDocAdd({ jobId = null, taskId = null, runId = null, kind = 'resume',
   const text = String(sourceText == null ? '' : sourceText).slice(0, APPDOC_TEXT_CAP);
   const id = uid('adoc');
   run(`INSERT INTO application_documents (id, job_id, task_id, run_id, kind, family, base_name, company,
-         pdf_path, body_path, source_text, sha256, size_bytes, created_at, sent_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+         pdf_path, body_path, source_text, sha256, size_bytes, created_at, sent_at,
+         fit_score, blocks_json, checklist_json, standards_version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
       [id, job, taskId || null, runId || null, String(kind || 'resume').slice(0, 40), family || null,
        baseName ? String(baseName).slice(0, 300) : null, company ? String(company).slice(0, 300) : null,
        pdfPath || null, bodyPath || null, text, appDocHash(pdfPath, text),
-       Number.isFinite(Number(sizeBytes)) && sizeBytes !== null ? Number(sizeBytes) : null, createdAt || now()]);
+       Number.isFinite(Number(sizeBytes)) && sizeBytes !== null ? Number(sizeBytes) : null, createdAt || now(),
+       fitScore == null || !Number.isFinite(Number(fitScore)) ? null : Number(fitScore),
+       blocks ? JSON.stringify(blocks).slice(0, 200000) : null, checklist ? JSON.stringify(checklist).slice(0, 200000) : null,
+       standardsVersion ? String(standardsVersion).slice(0, 40) : null]);
   return appDocRow(get('SELECT * FROM application_documents WHERE id = ?', [id]));
 }
 

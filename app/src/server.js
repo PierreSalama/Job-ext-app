@@ -2071,6 +2071,52 @@ async function handle(req, res, parsed) {
     const r = db.appDocsBackfill(root);
     return sendJson(res, 200, { ok: true, root, ...r });
   }
+  // ---- library résumé for one job (plan v2 chunk D) ----
+  // Builds a one-page résumé from the block library, prints it, runs every writing standard and
+  // returns it with the fit score and why each block was picked. It is a PREVIEW: it is stored on
+  // application_documents only when the caller asks (save:true), every check passed, every block is
+  // approved, and documents.libraryTailoring is switched on (off by default).
+  if (req.method === 'POST' && pathname === '/resume/library/tailor') {
+    const body = await readJson(req);
+    const job = body.jobId ? db.getJob(body.jobId) : null;
+    if (!job) return sendJson(res, 404, { ok: false, error: 'job not found' });
+    const settings = db.getSettings();
+    const { tailorForJob } = require('./resume/tailor');
+    const { measureFill, pdfPages } = require('./resume/measure');
+    const chrome = require('./browser/cdp').findChrome();
+    if (!chrome) return sendJson(res, 503, { ok: false, error: 'Chrome not found, cannot measure the page' });
+    const outDir = path.join(opts.userDataDir || require('os').tmpdir(), 'library-resumes');
+    fs.mkdirSync(outDir, { recursive: true });
+    const stem = `${String(job.id).replace(/[^\w-]/g, '')}-${Date.now()}`;
+    let r;
+    try {
+      r = await tailorForJob(job, {
+        settings,
+        measure: (html) => measureFill(html, chrome),
+        print: async (html) => {
+          const htmlPath = path.join(outDir, `${stem}.html`); const pdfPath = path.join(outDir, `${stem}.pdf`);
+          fs.writeFileSync(htmlPath, html, 'utf8');
+          await resumeDocs.renderPdf(htmlPath, pdfPath);
+          return { pdfPath, pages: pdfPages(pdfPath) };
+        },
+      });
+    } catch (e) { return sendJson(res, 500, { ok: false, error: `library résumé failed: ${e.message}` }); }
+    const enabled = !!(settings.documents && settings.documents.libraryTailoring);
+    let saved = null; let notSaved = null;
+    if (body.save) {
+      if (!r.ok) notSaved = 'not every check passed';
+      else if (!enabled) notSaved = 'documents.libraryTailoring is off';
+      else {
+        saved = db.appDocAdd({ jobId: job.id, kind: 'resume', family: r.track, baseName: 'block-library', company: job.company,
+          pdfPath: r.pdfPath, sourceText: r.text, fitScore: r.fitScore, blocks: r.blocks, checklist: r.checklist,
+          standardsVersion: r.standardsVersion });
+      }
+    }
+    // ok:true means the preview was built; usable says whether it passed every gate (the dashboard's
+    // api() treats ok:false as a failed request and would hide the preview and its reasons).
+    const { html, ok: usable, ...rest } = r;
+    return sendJson(res, 200, { ...rest, ok: true, usable, saved, notSaved, html: body.html ? html : undefined });
+  }
   if (req.method === 'GET' && (jm = m(/^\/application-documents\/([^/]+)$/))) {
     const withText = parsed.searchParams.get('text') === '1';
     const doc = db.appDocGet(jm[1], { withText });

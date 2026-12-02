@@ -76,7 +76,7 @@ function corpusNumbers(corpus) {
 const CHECKS = [
   { id: 'one-page-fill', version: '1.0.0', title: 'Exactly one page, filled to at least 95%',
     check: (d) => (d.layout ? [
-      ...(d.layout.pages !== 1 ? [`renders to ${d.layout.pages} pages, must be exactly 1`] : []),
+      ...(d.layout.pages == null ? ['the printed PDF page count was not checked'] : d.layout.pages !== 1 ? [`renders to ${d.layout.pages} pages, must be exactly 1`] : []),
       ...(d.layout.fill < 0.95 ? [`page is ${(d.layout.fill * 100).toFixed(1)}% full, must be at least 95%`] : []),
       ...(d.layout.fill > 1.0 ? [`content overflows the page (${(d.layout.fill * 100).toFixed(1)}%)`] : []),
     ] : ['layout was not measured']) },
