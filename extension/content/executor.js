@@ -2725,8 +2725,12 @@ export async function run(task, context, helpers) {
       report({ transcriptAppend: { kind: 'recovery', note: 'cloudflare human-check — alerted you (notification + flashing tab + badge + in-page banner + beep); waiting for you to verify' } });
       const cf0 = Date.now();
       const HUMAN_WAIT_MS = 360000;   // full wait when the user is actually present
-      const PROBE_MS = 30000;         // UNATTENDED FAST-SKIP: with no interaction in 30s, park instead
-                                      // of burning 6 min per hit — the overnight-run killer (27 hits × 6 min).
+      // UNATTENDED FAST-SKIP: with no interaction in 30s, park instead of burning 6 min per hit (the
+      // overnight-run killer, 27 hits × 6 min). When the app says BotView relays bot checks to Pierre's
+      // phone (context.humanCheckHoldMs), hold that long instead: his click from the viewer arrives
+      // minutes later, and it must land on this live application, not on a tab we already closed.
+      const holdMs = Number(context?.humanCheckHoldMs) || 0;
+      const PROBE_MS = holdMs > 0 ? Math.min(holdMs, HUMAN_WAIT_MS) : 30000;
       let cfCleared = false, lastPing = Date.now(), userSeen = false;
       // The user is "present" only if they actually touch this machine while the check is up.
       const onAct = () => { userSeen = true; };

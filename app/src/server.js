@@ -823,6 +823,11 @@ async function queueNext(force = false, skipHosts = null) {
   }
   let predictedSkipped = 0;
   let predictedShadow = 0;
+  // WALL BURST (2 Dec 2026): right after a real wall lift, that site's queued jobs are scanned first (the loop walks from
+  // the END of the list) and ranked first below, so the fresh clearance turns into applications. Gates are unchanged.
+  let burstIds = null;
+  try { const wb = db.wallBurstTaskIds(); if (wb && wb.ids.size) burstIds = wb.ids; } catch { burstIds = null; }
+  if (burstIds && !force) queued = [...queued.filter((t) => !burstIds.has(t.id)), ...queued.filter((t) => burstIds.has(t.id))];
   for (let i = queued.length - 1; i >= 0; i--) {
     const t = queued[i];
     const j = db.getJob(t.jobId);
@@ -967,6 +972,7 @@ async function queueNext(force = false, skipHosts = null) {
   if (!candidates.length) return { task: null, reason: 'empty', concurrency };
   // Rank candidates: highest rankJob first; ties broken by oldest-first (stable original order).
   for (const c of candidates) { try { c.rank = db.rankJob(c.j, db.resolveProfileId(c.j.source)) + levelPreference(c.j.title, s.preferLevel); } catch { c.rank = 0; } }
+  if (burstIds) for (const c of candidates) if (burstIds.has(c.t.id)) c.rank += 1000;   // the burst site first, best fit first within it
   candidates.sort((a, b) => (b.rank - a.rank) || (a.order - b.order));
   let task = candidates[0].t, job = candidates[0].j;
   if (!task) return { task: null, reason: 'empty', concurrency };
@@ -1082,6 +1088,17 @@ async function queueNext(force = false, skipHosts = null) {
       profileId,
       bringToFront: !!s.bringToFrontToHydrate,   // SW focuses the apply window so an occluded page isn't throttled
       frontToHydrate: s.frontToHydrate !== false,  // reactive front-until-hydrated when the apply tab reports itself occluded (default ON)
+      // HOLD THE WALL FOR PIERRE (2 Dec 2026). The executor gave a Cloudflare check 30 s before parking unless someone
+      // moved the mouse IN that tab, so the tab was gone before Pierre could open the Nexus Pulse viewer, and his
+      // click never landed on a live application. While BotView relays bot checks to him, hold it open this long
+      // (autoApply.humanCheckHoldSeconds, default 300, 0 = the old 30 s probe); solved in place, the same tab carries on.
+      humanCheckHoldMs: (() => {
+        try {
+          if (!db.humanRelayActive()) return 0;
+          const sec = s.humanCheckHoldSeconds === undefined ? 300 : Number(s.humanCheckHoldSeconds);
+          return Number.isFinite(sec) && sec > 0 ? Math.min(360, sec) * 1000 : 0;
+        } catch { return 0; }
+      })(),
       // COOLDOWN: relax easyApplyOnly for the EXECUTOR too, so it DRIVES external/company-site postings
       // instead of fast-skipping them ("External site skipped") while LinkedIn Easy-Apply is capped —
       // otherwise the dispatched external/Indeed jobs get skipped and the node still produces nothing.
@@ -2309,15 +2326,41 @@ async function handle(req, res, parsed) {
   // Never solves anything itself: it only runs after a human already answered the page.
   if (req.method === 'POST' && pathname === '/auto-apply/wall-lifted') {
     const body = await readJson(req);
-    const r = db.wallLifted({ site: body.site, limit: Math.min(Math.max(Number(body.limit) || 300, 1), 1000) });
+    // BotView 1.1.0 called every closed walled tab a lift (61 of Pierre's 65, 30 Nov - 2 Dec). Only 1.2.0+ checks that the
+    // page really turned real, and only it sends `clicks`; an older BotView's lift still requeues but opens no burst.
+    const src = String(body.source || 'unknown').slice(0, 20);
+    const r = db.wallLifted({
+      site: body.site, limit: Math.min(Math.max(Number(body.limit) || 300, 1), 1000),
+      source: src === 'botview' && body.clicks === undefined ? 'botview-1.1' : src, waitedS: body.waited_s, clicks: body.clicks,
+    });
     if (!r.ok) return sendJson(res, 400, r);
     if (!extLink.clearBreakerToken) {
       extLink.clearBreakerToken = `cb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
       extLink.clearBreakerArmedAt = Date.now();
     }
-    log.info(`wall lifted on ${r.host} (${String(body.source || 'unknown').slice(0, 20)}): ${r.requeued} requeued, ${r.pulledForward} pulled forward; ext clear-breaker armed`);
+    log.info(`wall lifted on ${r.host} (${String(body.source || 'unknown').slice(0, 20)}): ${r.requeued} requeued, ${r.pulledForward} pulled forward; ext clear-breaker armed`
+      + (r.burstUntil ? `; ${r.host} jobs go first until ${r.burstUntil}` : ''));
     broadcast('queue.updated', { action: 'wall-lifted', host: r.host });
     return sendJson(res, 200, { ...r, clearBreaker: extLink.clearBreakerToken });
+  }
+  // The wall is back (BotView saw a bot check go up). Ends that site's burst and closes the lift's window in the stats.
+  if (req.method === 'POST' && pathname === '/auto-apply/wall-up') {
+    const body = await readJson(req).catch(() => ({}));
+    const r = db.wallUp({ site: body.site, source: String(body.source || 'unknown').slice(0, 20) });
+    if (!r.ok) return sendJson(res, 400, r);
+    log.info(`wall up on ${r.host}${r.burstEnded ? ' - burst ended' : ''}`);
+    return sendJson(res, 200, r);
+  }
+  // What each lift bought: applications started and confirmed before the next wall.
+  if (req.method === 'GET' && pathname === '/auto-apply/wall-lifts') {
+    const days = Number(parsed.searchParams.get('days')) || 3;
+    const lifts = db.wallLiftStats({ days, host: parsed.searchParams.get('host') || null });
+    const sum = (k) => lifts.reduce((a, l) => a + (Number(l[k]) || 0), 0);
+    return sendJson(res, 200, {
+      ok: true, days, burst: db.wallBurst(), humanRelay: db.humanRelayActive(),
+      totals: { lifts: lifts.length, attempted: sum('attempted'), confirmed: sum('confirmed'), confirmedAnySite: sum('confirmedAnySite') },
+      lifts,
+    });
   }
   if (req.method === 'GET' && pathname === '/auto-apply/easyapply-status') {
     return sendJson(res, 200, { ok: true, ...db.easyApplyStatus() });

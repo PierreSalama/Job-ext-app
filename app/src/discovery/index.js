@@ -467,6 +467,15 @@ function createDiscoveryService({ ingestJobs, broadcast = () => {}, runner = def
         // so a per-tick gate would have undercounted the real request volume by up to 15x — which
         // is exactly how 281 LinkedIn scrapes happened on a day nothing looked wrong.
         // A `force`d (manual) run still asks: the account doesn't care who pressed the button.
+        // WALL BURST (2 Dec 2026): a bot check on this site was just cleared. Searches would spend that clearance on
+        // page loads and can raise the wall again, so they wait until the burst ends; applications go first.
+        try {
+          const wb = db.wallBurst();
+          if (wb && String(wb.host || '').split('.')[0] === String(source).toLowerCase()) {
+            log.info(`skip ${source} search - ${wb.host} wall just lifted, applications first until ${wb.until}`);
+            return { source, status: 'skipped', reason: 'wall-burst' };
+          }
+        } catch { /* no burst info: search as usual */ }
         const gate = safety.decideTouch({
           safety: aa.safety,
           platform: source,

@@ -949,6 +949,25 @@ const MIGRATIONS = [
     run("UPDATE auto_apply_tasks SET walled_since = ? WHERE state = 'queued' AND scheduled_at IS NOT NULL AND scheduled_at > ?", [t, t]);
   },
 
+  // EVERY WALL LIFT, AND WHAT IT BOUGHT (Pierre, 2 Dec 2026: "make it where it gets utilized"). One row per
+  // /auto-apply/wall-lifted; next_wall_at is set by the next /auto-apply/wall-up for the same site, so
+  // wallLiftStats can say how many applications each lift turned into before the wall came back.
+  () => {
+    exec(`CREATE TABLE IF NOT EXISTS wall_lifts (
+            id            TEXT PRIMARY KEY,
+            host          TEXT NOT NULL,
+            source        TEXT,
+            at            TEXT NOT NULL,
+            waited_s      INTEGER,
+            clicks        INTEGER,
+            requeued      INTEGER NOT NULL DEFAULT 0,
+            pulled        INTEGER NOT NULL DEFAULT 0,
+            burst_until   TEXT,
+            next_wall_at  TEXT
+          );`);
+    exec('CREATE INDEX IF NOT EXISTS idx_wall_lifts_host_at ON wall_lifts(host, at DESC);');
+  },
+
 ];
 
 // SUCCESS-TRUTH quarantine (shared by the migration above and exported for tests).
@@ -4347,8 +4366,15 @@ function neverStarted(transcript) {
   let notes = [];
   try { notes = JSON.parse(raw); } catch { return false; }   // unparseable → treat as real activity
   if (!Array.isArray(notes) || !notes.length) return true;
-  return notes.every((e) => {
-    const t = String((e && (e.note || e.text || e.step)) || '');
+  const label = (e) => String((e && (e.note || e.text || e.step)) || '');
+  // Only THIS hand-out counts (Pierre, 2 Dec 2026). The test used to read the whole history, so a job
+  // that had EVER run before - every job a wall lift put back - was failed as "timed out" when the
+  // extension did not pick its new hand-out up within 2 minutes: 31 of the Indeed jobs requeued on
+  // 1 Dec ended 'failed' with "scheduled (mode=auto)" as their last line and 0 attempts.
+  let from = 0;
+  for (let i = notes.length - 1; i >= 0; i--) { if (/^scheduled \(mode=/i.test(label(notes[i]))) { from = i; break; } }
+  return notes.slice(from).every((e) => {
+    const t = label(e);
     return !t || /^scheduled \(mode=|^self-heal retry after/i.test(t);
   });
 }
@@ -4586,7 +4612,19 @@ function wallHostFamily(site) {
     ? parts.slice(-3).join('.') : two;
 }
 
-function wallLifted({ site, limit = 300 } = {}) {
+// THE BURST AFTER A REAL LIFT (Pierre, 2 Dec 2026: "make it where it gets utilized, not where it just gets another one
+// right after"). A person (or Cloudflare itself, on the same page) just cleared the check, so that site's clearance is
+// fresh in the applier Chrome. For WALL_BURST_MINUTES the dispatcher scans and ranks that site's queued jobs first
+// (best fit first, through every normal gate: budget, pacing gap, safety governor) and Indeed discovery searches wait,
+// so the clearance is spent on applications instead of page loads. The burst ends early when the wall comes back.
+const WALL_BURST_MINUTES = 20;
+const WALL_LIFT_SOURCES_THAT_BURST = new Set(['botview', 'user']);
+const wallHostSql = (fam) => ({
+  sql: `(lower(coalesce(j.job_url, '')) LIKE ? OR lower(coalesce(j.job_url, '')) LIKE ?)`,
+  args: [`%://${fam}/%`, `%.${fam}/%`],
+});
+
+function wallLifted({ site, limit = 300, source = 'unknown', waitedS = null, clicks = null, burstMinutes = WALL_BURST_MINUTES } = {}) {
   const fam = wallHostFamily(site);
   if (!fam) return { ok: false, error: 'site must be a host name like ca.indeed.com' };
   const t = now();
@@ -4607,7 +4645,91 @@ function wallLifted({ site, limit = 300 } = {}) {
         AND NOT ${AI_LANE_ATS_URL_SQL}
       ORDER BY t.created_at ASC LIMIT ?`, [t, ...hostArgs, limit]);
   for (const r of deferred) run(`UPDATE auto_apply_tasks SET scheduled_at=?, walled_since=NULL, updated_at=? WHERE id=? AND state='queued'`, [t, t, r.id]);
-  return { ok: true, host: fam, requeued: piled.length, pulledForward: deferred.length };
+  const src = String(source || 'unknown').slice(0, 20);
+  const id = `wl_${crypto.randomUUID()}`;
+  let burstUntil = null;
+  if (WALL_LIFT_SOURCES_THAT_BURST.has(src)) {
+    const mins = Math.max(1, Math.min(60, Number(burstMinutes) || WALL_BURST_MINUTES));
+    burstUntil = new Date(Date.now() + mins * 60e3).toISOString();
+    kvSet('wallBurst', { host: fam, until: burstUntil, liftId: id, at: t });
+  }
+  if (src === 'botview') kvSet('humanRelaySeenAt', t);
+  const num = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Math.round(Number(v)));
+  run(`INSERT INTO wall_lifts (id, host, source, at, waited_s, clicks, requeued, pulled, burst_until)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [id, fam, src, t, num(waitedS), num(clicks), piled.length, deferred.length, burstUntil]);
+  return { ok: true, host: fam, requeued: piled.length, pulledForward: deferred.length, liftId: id, burstUntil };
+}
+
+// The wall is back on a site (BotView saw it go up). Closes the open lift's window for the stats and ends its burst.
+function wallUp({ site, source = 'unknown' } = {}) {
+  const fam = wallHostFamily(site);
+  if (!fam) return { ok: false, error: 'site must be a host name like ca.indeed.com' };
+  const t = now();
+  const open = get('SELECT id FROM wall_lifts WHERE host = ? AND next_wall_at IS NULL ORDER BY at DESC LIMIT 1', [fam]);
+  if (open) run('UPDATE wall_lifts SET next_wall_at = ? WHERE id = ?', [t, open.id]);
+  const b = kvGet('wallBurst');
+  let burstEnded = false;
+  if (b && b.host === fam && b.until && Date.parse(b.until) > Date.now()) { kvSet('wallBurst', { ...b, until: t, endedBy: 'wall-up' }); burstEnded = true; }
+  if (String(source) === 'botview') kvSet('humanRelaySeenAt', t);
+  return { ok: true, host: fam, closedLift: open ? open.id : null, burstEnded };
+}
+
+// The burst running now, or null.
+function wallBurst() {
+  const b = kvGet('wallBurst');
+  if (!b || !b.host || !b.until || !(Date.parse(b.until) > Date.now())) return null;
+  return b;
+}
+
+// The queued tasks on the burst's site (the dispatcher scans and ranks these first), or null when no burst runs.
+function wallBurstTaskIds() {
+  const b = wallBurst();
+  if (!b) return null;
+  const h = wallHostSql(b.host);
+  const rows = all(`SELECT t.id AS id FROM auto_apply_tasks t JOIN jobs j ON j.id = t.job_id
+                     WHERE t.state = 'queued' AND ${h.sql}`, h.args);
+  return { burst: b, ids: new Set(rows.map((r) => r.id)) };
+}
+
+// BotView has talked to this instance lately, so a person can be reached about a bot check from the Nexus Pulse viewer.
+function humanRelayActive({ withinDays = 7 } = {}) {
+  const at = kvGet('humanRelaySeenAt');
+  return !!(at && Date.now() - Date.parse(at) < withinDays * 864e5);
+}
+
+// What each lift bought: applications started on that site, and confirmed submissions, between the lift and the next
+// wall (or now). Confirmed = the task is done with verified or confirmation-email evidence, submitted in that window.
+function wallLiftStats({ days = 3, host = null } = {}) {
+  const since = new Date(Date.now() - Math.max(0.1, Math.min(30, Number(days) || 3)) * 864e5).toISOString();
+  const lifts = host
+    ? all('SELECT * FROM wall_lifts WHERE at >= ? AND host = ? ORDER BY at ASC', [since, wallHostFamily(host) || host])
+    : all('SELECT * FROM wall_lifts WHERE at >= ? ORDER BY at ASC', [since]);
+  const nowIso = now();
+  const trusted = (ev) => { try { const e = JSON.parse(ev || 'null'); return !!(e && (e.type === 'verified' || e.type === 'confirmation-email')); } catch { return false; } };
+  return lifts.map((l) => {
+    const end = l.next_wall_at || nowIso;
+    const h = wallHostSql(l.host);
+    const rows = all(`SELECT t.state, t.transcript, t.submission_evidence, j.submitted_at
+                        FROM auto_apply_tasks t JOIN jobs j ON j.id = t.job_id
+                       WHERE t.updated_at >= ? AND ${h.sql}`, [l.at, ...h.args]);
+    let attempted = 0;
+    let confirmed = 0;
+    for (const r of rows) {
+      let tr = [];
+      try { tr = JSON.parse(r.transcript || '[]'); } catch { tr = []; }
+      if (Array.isArray(tr) && tr.some((e) => e && e.ts >= l.at && e.ts < end && /^executor started/i.test(String(e.note || '')))) attempted++;
+      if (r.state === 'done' && r.submitted_at && r.submitted_at >= l.at && r.submitted_at < end && trusted(r.submission_evidence)) confirmed++;
+    }
+    const anySite = get(`SELECT COUNT(*) AS n FROM auto_apply_tasks t JOIN jobs j ON j.id = t.job_id
+                          WHERE t.state = 'done' AND j.submitted_at >= ? AND j.submitted_at < ?
+                            AND (t.submission_evidence LIKE '%"type":"verified"%' OR t.submission_evidence LIKE '%"type":"confirmation-email"%')`, [l.at, end]);
+    return {
+      id: l.id, host: l.host, source: l.source, at: l.at, waitedS: l.waited_s, clicks: l.clicks,
+      requeued: l.requeued, pulledForward: l.pulled, burstUntil: l.burst_until, nextWallAt: l.next_wall_at,
+      minutesToNextWall: l.next_wall_at ? Math.round((Date.parse(l.next_wall_at) - Date.parse(l.at)) / 6e3) / 10 : null,
+      attempted, confirmed, confirmedAnySite: (anySite && anySite.n) || 0,
+    };
+  });
 }
 
 // Repair PASSIVE-CAPTURE false submits: auto-apply-discovered jobs that the page
@@ -6905,7 +7027,7 @@ module.exports = {
   setSignedOut, clearSignedOut, isSignedOut, signedOutStatus, signedOutEligible,
   aiPerformance,
   aiLogForJob,
-  expireWalledTasks, retireUnanswerableParks, wallLifted, wallHostFamily,
+  expireWalledTasks, retireUnanswerableParks, wallLifted, wallHostFamily, wallUp, wallBurst, wallBurstTaskIds, humanRelayActive, wallLiftStats,
   aiLog, aiLogList, aiUsage,
   aiRunCreate, aiStepAppend, aiRunFinish, aiRunLinkJob, aiRunsBackfillJobLinks, aiRunGet, aiRunSteps, aiRunList,
   aiBlockCreate, aiBlockList, aiBlockGet, aiBlockResolve, aiBlockDismiss, codeHoldCreate, codeHoldCreateDryRun, codeHoldGet, codeHoldByBlock, codeHoldList, codeHoldClaim, codeHoldFinish, codeHoldExpireForProfile, codeHoldSweep, aiBlockCounts,
