@@ -18,6 +18,7 @@ const API_VERSION = '2023-06-01';
 // apiFirst: provider.js puts this API attempt AHEAD of claude-cli, which becomes the fallback.
 const SUPPORTS = ['effort', 'thinking', 'strictModel', 'usageLog', 'apiFirst'];
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const NET_RETRY_DELAYS_MS = [1000, 3000]; // waits before the 2nd and 3rd try of a dropped request
 
 async function status(cfg) {
   if (!cfg?.apiKey) return { available: false, reason: 'no API key', needsKey: true, supports: SUPPORTS };
@@ -56,16 +57,32 @@ async function generate({ prompt, system, schema, model, timeoutMs, cfg }) {
     body.tool_choice = { type: 'tool', name: 'emit_result' };
   }
 
+  // A DROPPED CONNECTION IS RETRIED (2026-12-02). Measured on Server-PC: 42 of 1564 API calls since
+  // 28 Nov died as "fetch failed" 0.3-4 s in, unrelated to prompt size, while the same host answered
+  // 30 of 30 test requests. With the claude-cli fallback signed out, each one killed a whole apply
+  // run (provider_failed). A timeout is NOT retried: that is a slow answer, not a lost one.
+  const delays = Array.isArray(cfg?.netRetryDelaysMs) ? cfg.netRetryDelaysMs : NET_RETRY_DELAYS_MS;
+  const payload = JSON.stringify(body);
   let r;
-  try {
-    r = await fetch(ENDPOINT, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': API_VERSION },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs || cfg.timeoutMs || 120000),
-    });
-  } catch (e) {
-    throw Object.assign(new Error('Anthropic request failed: ' + (e.message || e)), { code: 'ANTHROPIC_NET' });
+  for (let attempt = 0; ; attempt++) {
+    try {
+      r = await fetch(ENDPOINT, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': API_VERSION },
+        body: payload,
+        signal: AbortSignal.timeout(timeoutMs || cfg.timeoutMs || 120000),
+      });
+      break;
+    } catch (e) {
+      const why = e?.cause?.code || e?.cause?.message || '';
+      const timedOut = e?.name === 'TimeoutError' || e?.name === 'AbortError';
+      if (!timedOut && attempt < delays.length) {
+        log.warn(`request dropped (${e.message || e}${why ? ', ' + why : ''}), retry ${attempt + 1} of ${delays.length}`);
+        await new Promise((res) => setTimeout(res, delays[attempt]));
+        continue;
+      }
+      throw Object.assign(new Error('Anthropic request failed: ' + (e.message || e) + (why ? ` (${why})` : '')), { code: 'ANTHROPIC_NET' });
+    }
   }
   if (r.status === 401 || r.status === 403) {
     throw Object.assign(new Error('Anthropic auth failed — check your API key'), { code: 'ANTHROPIC_AUTH' });
@@ -95,4 +112,4 @@ async function generate({ prompt, system, schema, model, timeoutMs, cfg }) {
   return { text, json: null, usage };
 }
 
-module.exports = { status, generate, costControls, SUPPORTS, name: 'anthropic' };
+module.exports = { status, generate, costControls, SUPPORTS, NET_RETRY_DELAYS_MS, name: 'anthropic' };
