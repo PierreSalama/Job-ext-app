@@ -181,6 +181,11 @@ const DEFAULTS = {
     keywordCount: 12,        // top-N keywords extracted per indexed document
     maxFolderFiles: 2000,    // safety cap when indexing a linked local folder
     maxFolderDepth: 6,       // how deep to walk a linked folder tree
+    // TAILORED RÉSUMÉS (resume/fact-gate.js). The career export is read as facts when the folder
+    // exists. confirmedFacts are lines Pierre confirmed by hand ("HTML", "degree covered machine
+    // learning") so the fact gate accepts them.
+    careerExportDir: '',     // '' = C:/ProgramData/JAT-Remote/career-export
+    confirmedFacts: [],
   },
 
   autoApply: {
@@ -307,6 +312,9 @@ const DEFAULTS = {
     // Role families ('it' | 'hybrid' | 'dev') whose postings must SHOW they clear salaryFloor:
     // posted pay, else pay in the text, else an AI estimate (pay-estimate.js). Empty = old rule.
     payCheckFamilies: [],
+    // Base résumé per role family: { it: '<documentId>', hybrid: '<documentId>' }. Developer roles
+    // (and any family not listed) keep resumeDocId / the default résumé.
+    resumeByFamily: {},
     experienceYears: 0,           // your years of experience; >0 = skip jobs that demand many more
     seniorityMax: 'any',          // 'any' | 'entry' | 'mid' | 'senior' — skip roles above this level
     preferLevel: 'any',           // 'any' | 'intermediate' — RANK intermediate/II titles first, senior after (still allowed)

@@ -26,6 +26,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const { voiceCheck, report } = require('../voice-check');
+const factGate = require('../../resume/fact-gate');
 const cdp = require('../../browser/cdp');
 
 let log = { info() {}, warn() {}, error() {} };
@@ -151,6 +152,9 @@ function makeDocumentTools(opts = {}) {
     root = APPLICATIONS_ROOT,
     template = RESUME_TEMPLATE,
     candidateName = 'PierreSalama',
+    // () => fact base (resume/fact-gate.js buildFactBase). When given, write_resume refuses any
+    // résumé that names a skill, number, employer or title outside his facts.
+    facts = null,
   } = opts;
 
   const folderFor = (company) => path.join(root, slugify(company));
@@ -205,6 +209,14 @@ function makeDocumentTools(opts = {}) {
         if (missing.length) {
           return `refused: the résumé has no ${missing.join(' and no ')}. Build from my_resume, which has both. `
             + 'Shortening a résumé never means dropping the work history.';
+        }
+        // THE FACT GATE (resume/fact-gate.js). "Invent nothing" in the description is a request;
+        // this is the check. Loaded per call so a confirmed fact or a new career export counts at once.
+        if (typeof facts === 'function') {
+          let fb = null;
+          try { fb = facts(); } catch (e) { return `refused: the facts could not be loaded (${e.message}), so nothing can be verified`; }
+          const check = factGate.checkResume(String(bodyHtml), fb);
+          if (!check.ok) return `refused, ${factGate.report(check)}`;
         }
         return null;
       },
@@ -263,4 +275,4 @@ function makeDocumentTools(opts = {}) {
   return { tools, folderFor, resumeHead: () => resumeHead(template) };
 }
 
-module.exports = { makeDocumentTools, renderPdf, resumeHead, slugify, APPLICATIONS_ROOT, RESUME_TEMPLATE, BUNDLED_TEMPLATE };
+module.exports = { makeDocumentTools, renderPdf, resumeHead, slugify, APPLICATIONS_ROOT, RESUME_TEMPLATE, BUNDLED_TEMPLATE, AUTHORED_TEMPLATE };

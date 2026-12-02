@@ -338,9 +338,18 @@ function makeJatTools(opts = {}) {
       description: 'Read the candidate REAL resume on file. Do this BEFORE write_resume, every '
         + 'time. It is the only source of his work history, projects and achievements. Everything '
         + 'you put on a tailored resume must come from here or from my_profile. Choose what to '
-        + 'lead with and how to word it for this posting. Invent nothing.',
-      args: [],
-      run: () => {
+        + 'lead with and how to word it for this posting. Invent nothing. Pass jobTitle (the '
+        + "posting's title): IT and developer-plus-IT roles get the base résumé he approved for them.",
+      args: ['jobTitle'],
+      run: (args = {}) => {
+        // ROLE-FAMILY BASE (Pierre, 2 Dec 2026): an IT or hybrid posting starts from the base he
+        // approved for that family. Same facts, different emphasis. Falls back to the default.
+        if (args && args.jobTitle) {
+          try {
+            const { family, doc: base } = require('../../resume/base-picker').familyBase(db, { title: String(args.jobTitle) });
+            if (base) return `--- ${base.name} (his approved ${family} base résumé, use this for this posting) ---\n${base.textContent}`;
+          } catch { /* fall back to the default below */ }
+        }
         let doc = null;
         try { doc = db.defaultDocument('resume'); } catch { /* reported below */ }
         if (!doc) {

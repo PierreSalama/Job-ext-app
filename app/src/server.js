@@ -21,6 +21,9 @@ const { isNonAttemptSkip } = require('./apply-outcome');
 const watchlist = require('./watchlist');
 const salary = require('./salary');
 const payEstimate = require('./pay-estimate');
+const basePicker = require('./resume/base-picker');
+const factGate = require('./resume/fact-gate');
+const resumeDocs = require('./ai/tools/documents');
 const { roleFamily } = require('./role-family');
 const emailSweep = require('./email-sweep');
 const provider = require('./ai/provider');
@@ -1029,7 +1032,9 @@ async function queueNext(force = false, skipHosts = null) {
   // returns 'derived'); the executor scopes its qa lookups + answer-recording to it.
   const profileId = (profile && profile.id && profile.id !== 'derived') ? profile.id : db.resolveProfileId(job.source);
   if (!profile) profile = db.deriveProfileFromLearned(profileId);
-  const resume = (s.resumeDocId && db.getDocument(s.resumeDocId, { withText: true })) || db.defaultDocument('resume');
+  // Base résumé by role family (resume/base-picker.js): an IT or hybrid job uploads its approved
+  // base; everything else keeps the explicit pick, then the default, exactly as before.
+  const { doc: resume } = basePicker.resumeForJob(db, job, db.getSettings());
   // THE OTHER WAY AN ANSWER REACHES A REAL FORM.
   //
   // These harvested fields are shipped to the extension, which matches them against the page
@@ -2991,12 +2996,24 @@ async function handle(req, res, parsed) {
   }
   if (req.method === 'POST' && pathname === '/ai/tailor-resume') {
     const ctx = await aiFeature(); if (!ctx) return;
+    // Start from the job's role-family base unless the caller named a document.
+    if (!ctx.body.documentId && ctx.job) {
+      const base = basePicker.familyBase(db, ctx.job);
+      if (base.doc) { ctx.resume = base.doc; ctx.resumeText = base.doc.textContent || ''; }
+    }
     if (!ctx.resumeText) return sendJson(res, 400, { ok: false, error: 'no resume text on file — upload a resume in Documents' });
     const r = await provider.run(prompts.tailorResume(ctx));
+    // THE FACT GATE: a tailored résumé that claims anything outside his facts is refused, never
+    // handed back as if it were usable.
+    const { facts } = factGate.loadFactSources(db, { authoredPath: resumeDocs.AUTHORED_TEMPLATE });
+    const check = factGate.checkResume(r.text, facts);
+    if (!check.ok) {
+      return sendJson(res, 422, { ok: false, error: factGate.report(check), violations: check.violations, provider: r.provider });
+    }
     if (ctx.body.jobId) {
       db.recordEvent({ jobId: ctx.body.jobId, type: 'resume_tailored', source: 'ai', summary: `Tailored from ${ctx.resume?.name || 'resume'}` });
     }
-    return sendJson(res, 200, { ok: true, text: r.text, provider: r.provider });
+    return sendJson(res, 200, { ok: true, text: r.text, provider: r.provider, base: ctx.resume?.name || null });
   }
   if (req.method === 'POST' && pathname === '/ai/answer-question') {
     const body = await readJson(req);

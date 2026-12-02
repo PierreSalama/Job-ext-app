@@ -23,7 +23,8 @@ const { runAgent } = require('./agent-loop');
 const sandbox = require('./tools/sandbox');
 const { makeBrowserTools } = require('./tools/browser');
 const { makeJatTools, ENGAGED } = require('./tools/jat');
-const { makeDocumentTools } = require('./tools/documents');
+const { makeDocumentTools, AUTHORED_TEMPLATE } = require('./tools/documents');
+const factGate = require('../resume/fact-gate');
 const { makeEscalateTools } = require('./tools/escalate');
 const { makePolicy, wrapTools } = require('./guardrails');
 const db = require('../db');
@@ -253,7 +254,9 @@ async function start({
       toolList = [
         ...browserTools,
         ...makeJatTools({ profileId: key || null, peers: makePeers(), getRunId: () => (rec ? rec.runId : null) }).tools,
-        ...makeDocumentTools().tools,
+        // The fact gate rides on write_resume: a tailored résumé that claims anything outside his
+        // facts is refused, so the agent rewrites it instead of attaching it.
+        ...makeDocumentTools({ facts: () => factGate.loadFactSources(db, { authoredPath: AUTHORED_TEMPLATE }).facts }).tools,
         // Escalation last so it can reach the live page for the auto-submit branch, and so the
         // autonomy mode chosen for THIS run is what `submit` obeys.
         ...makeEscalateTools({
