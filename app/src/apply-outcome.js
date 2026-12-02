@@ -63,19 +63,27 @@ function isNonAttemptSkip(state, lastError) {
 const WALL_PILE_RX = /^pile: cloudflare/i;
 const FORM_CONTACT_RX = /sees apply form|haveForm=true|trace:field |trace:scan fillable=[1-9]|cleared after human verification|clicking "(submit|send|apply|review)/i;
 const RUN_START_RX = /executor started in tab|apply tab \S+ opened/i;
+// The Cloudflare human check itself, as the executor and Indeed's interstitial word it. Deliberately
+// Cloudflare-only: a CAPTCHA gate, a sign-in wall or an hCaptcha are real sessions and stay charged.
+const CF_WALL_RX = /cloudflare human-check|cloudflare needs a human check|cloudflare check —|bot challenge \(cloudflare\)|additional verification required[^]*ray id/i;
 const entryText = (e) => (typeof e === 'string' ? e : [e && e.note, e && e.text, e && e.msg].filter(Boolean).join(' '));
 
 function isWallOnlyAttempt({ state, lastError, botChallenge, transcript } = {}) {
   const st = String(state || '').toLowerCase();
-  const walled = (st === 'awaiting_review' && WALL_PILE_RX.test(String(lastError || '')))
-    || (st === 'queued' && !!botChallenge && typeof botChallenge === 'object');
-  if (!walled) return false;
   const t = Array.isArray(transcript) ? transcript : [];
   let start = -1;
   t.forEach((e, i) => { if (RUN_START_RX.test(entryText(e))) start = i; });
   // No run marker at all means we cannot tell which session this was: stay charged.
   if (start < 0) return false;
-  return !t.slice(start).some((e) => FORM_CONTACT_RX.test(entryText(e)));
+  const run = t.slice(start);
+  // A walled run can also end as 'failed' (live 2 Dec 2026, task_dd2ffdb9: Indeed wall at 20:38Z, three
+  // "Cloudflare needs a human check" waits, never a form, then state=failed with no new lastError). Its
+  // charge was the wall alone, so it counts as walled when THIS run shows the Cloudflare check.
+  const walled = (st === 'awaiting_review' && WALL_PILE_RX.test(String(lastError || '')))
+    || (st === 'queued' && !!botChallenge && typeof botChallenge === 'object')
+    || (st === 'failed' && run.some((e) => CF_WALL_RX.test(entryText(e))));
+  if (!walled) return false;
+  return !run.some((e) => FORM_CONTACT_RX.test(entryText(e)));
 }
 
-module.exports = { NON_ATTEMPT_SKIP_RX, isNonAttemptSkip, isWallOnlyAttempt, FORM_CONTACT_RX };
+module.exports = { NON_ATTEMPT_SKIP_RX, isNonAttemptSkip, isWallOnlyAttempt, FORM_CONTACT_RX, CF_WALL_RX };

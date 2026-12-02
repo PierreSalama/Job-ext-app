@@ -27,6 +27,20 @@ const WALLED_RUN = [
   { kind: 'recovery', note: 'cloudflare human-check — alerted you (notification + flashing tab + badge + in-page banner + beep); waiting for you to verify' },
   { kind: 'recovery', note: 'bot challenge (cloudflare) — needs human verification [cloudflare interstitial copy] — kept on the human-check pile' },
 ];
+// Live 2 Dec 2026 (task_dd2ffdb9, Prophecy Technologies): the wall met three times in one run, never a form,
+// and the run ended as state=failed without a new lastError.
+const FAILED_WALL_RUN = [
+  { note: 'scheduled (mode=auto)' },
+  { note: 'apply tab 2101663410 opened - loading' },
+  { note: 'executor started in tab 2101663410' },
+  { step: 0, level: 'ok', text: 'start mode=auto · profile=loaded · learned=4709 · resume=PierreSalama_2026.2.pdf' },
+  { kind: 'seen', text: 'sees job page: Find jobs Company Reviews Find salaries Upload your resume Sign in Employers / Post Job Additional Verification Required Your Ray ID for this req' },
+  { level: 'info', text: 'Cloudflare check — waiting a moment to see if it clears itself…' },
+  { level: 'warn', text: 'Cloudflare needs a human check — notifying you; auto-apply will continue once you verify' },
+  { kind: 'recovery', note: 'cloudflare human-check — alerted you (notification + flashing tab + badge + in-page banner + beep); waiting for you to verify' },
+  { step: 0, level: 'ok', text: 'start mode=auto · profile=loaded · learned=4709 · resume=PierreSalama_2026.2.pdf' },
+  { level: 'warn', text: 'Cloudflare needs a human check — notifying you; auto-apply will continue once you verify' },
+];
 const FORM_RUN = [
   { note: 'executor started in tab 2101651552' },
   { kind: 'seen', text: 'sees job page: Skip to main content Home Company reviews' },
@@ -53,10 +67,28 @@ test('only THIS run counts: a form in an earlier run of the same task does not b
 });
 
 test('anything else stays charged: other ends, other errors, no run marker', () => {
-  for (const st of ['failed', 'parked', 'done', 'skipped', 'running']) assert.equal(isWallOnlyAttempt({ state: st, lastError: PILE, transcript: WALLED_RUN }), false, st);
+  for (const st of ['parked', 'done', 'skipped', 'running']) assert.equal(isWallOnlyAttempt({ state: st, lastError: PILE, transcript: WALLED_RUN }), false, st);
   for (const e of ['needs 1 answer(s)', 'CAPTCHA gate — not auto-solvable by policy', '', null]) assert.equal(isWallOnlyAttempt({ state: 'awaiting_review', lastError: e, transcript: WALLED_RUN }), false, String(e));
   assert.equal(isWallOnlyAttempt({ state: 'queued', transcript: WALLED_RUN }), false, 'a plain requeue is not a wall');
   assert.equal(isWallOnlyAttempt({ state: 'awaiting_review', lastError: PILE, transcript: WALLED_RUN.slice(3) }), false, 'no run start: cannot tell');
+});
+
+test('a walled run that ends as failed is wall-only (live 2 Dec shape), with or without a lastError', () => {
+  assert.equal(isWallOnlyAttempt({ state: 'failed', transcript: FAILED_WALL_RUN }), true);
+  assert.equal(isWallOnlyAttempt({ state: 'failed', lastError: 'timed out waiting for human verification', transcript: FAILED_WALL_RUN }), true);
+  assert.equal(isWallOnlyAttempt({ state: 'failed', transcript: WALLED_RUN }), true, 'the pile wording of the same wall');
+});
+
+test('a failed run stays charged unless THIS run met the Cloudflare check and never a form', () => {
+  const plainFail = [{ note: 'executor started in tab 1' }, { kind: 'seen', text: 'sees job page: Software Developer at Acme' }, { level: 'warn', text: 'no advance button found' }];
+  assert.equal(isWallOnlyAttempt({ state: 'failed', lastError: 'stuck on a step (page stopped advancing) — will retry', transcript: plainFail }), false, 'an ordinary failure');
+  assert.equal(isWallOnlyAttempt({ state: 'failed', transcript: [...FAILED_WALL_RUN, { kind: 'seen', text: 'sees apply form: Add a resume' }] }), false, 'the wall cleared and a form was reached');
+  assert.equal(isWallOnlyAttempt({ state: 'failed', transcript: [...FAILED_WALL_RUN, ...plainFail] }), false, 'the wall was in an EARLIER run');
+  const captcha = [{ note: 'executor started in tab 2' }, { kind: 'recovery', note: 'CAPTCHA gate — not auto-solvable by policy' }];
+  assert.equal(isWallOnlyAttempt({ state: 'failed', transcript: captcha }), false, 'a CAPTCHA is not the Cloudflare check');
+  const signin = [{ note: 'executor started in tab 3' }, { kind: 'seen', text: 'sees job page: Sign in to Indeed to continue' }];
+  assert.equal(isWallOnlyAttempt({ state: 'failed', transcript: signin }), false, 'a sign-in wall is a real session');
+  assert.equal(isWallOnlyAttempt({ state: 'failed', transcript: FAILED_WALL_RUN.slice(3) }), false, 'no run start: cannot tell');
 });
 
 test('the old non-attempt rule is unchanged (a CAPTCHA skip still stays charged there)', () => {
@@ -114,4 +146,22 @@ test('PATCH: only the latest charge is refunded, never an earlier real session o
   assert.equal(applyHour(), a0 + 2);
   await patch(t.id, { state: 'awaiting_review', lastError: PILE, transcriptAppend: WALLED_RUN.slice(3) });
   assert.equal(applyHour(), a0 + 1, 'the first, real session stays charged');
+});
+
+test('PATCH: a walled run that ends as failed gives the hour slot back as a visit', async () => {
+  const t = mkTask();
+  const a0 = applyHour(), v0 = visitHour();
+  await patch(t.id, { state: 'running', transcriptAppend: FAILED_WALL_RUN.slice(0, 3) });
+  assert.equal(applyHour(), a0 + 1);
+  assert.equal((await patch(t.id, { state: 'failed', transcriptAppend: FAILED_WALL_RUN.slice(3) })).status, 200);
+  assert.equal(applyHour(), a0, 'the wall-only failed run no longer holds the slot');
+  assert.equal(visitHour(), v0 + 1);
+});
+
+test('PATCH: an ordinary failed run keeps its charge', async () => {
+  const t = mkTask();
+  const a0 = applyHour();
+  await patch(t.id, { state: 'running', transcriptAppend: FORM_RUN.slice(0, 1) });
+  await patch(t.id, { state: 'failed', lastError: 'stuck on a step (page stopped advancing) — will retry', transcriptAppend: FORM_RUN.slice(1, 4) });
+  assert.equal(applyHour(), a0 + 1);
 });
