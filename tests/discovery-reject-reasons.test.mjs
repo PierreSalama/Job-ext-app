@@ -44,6 +44,8 @@ test('every jobFit rejection reason maps to a named gate, not to itself', () => 
     'outside Canada (Austin, TX)': 'outside-country',
     'below your salary floor — stated pay tops out at ~85,000 CAD/yr, below 90,000': 'below-salary-floor',
     'off-target: title matches none of your keywords': 'title-keyword-miss',
+    'pay check pending — pay unknown, estimate pending': 'pay-estimate-pending',
+    'below your salary floor — no pay listed; estimated ~62,000 CAD/yr, below 80,000': 'below-salary-floor',
   };
   for (const [reason, expected] of Object.entries(cases)) {
     assert.equal(gateFor(reason), expected, `"${reason}" should count as ${expected}`);

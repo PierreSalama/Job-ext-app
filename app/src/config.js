@@ -304,6 +304,9 @@ const DEFAULTS = {
     // Reality check measured 2026-08-10: only 3.9% of postings state a salary at all, so this is a
     // safety net rather than a filter. 0 = off.
     salaryFloor: 0,
+    // Role families ('it' | 'hybrid' | 'dev') whose postings must SHOW they clear salaryFloor:
+    // posted pay, else pay in the text, else an AI estimate (pay-estimate.js). Empty = old rule.
+    payCheckFamilies: [],
     experienceYears: 0,           // your years of experience; >0 = skip jobs that demand many more
     seniorityMax: 'any',          // 'any' | 'entry' | 'mid' | 'senior' — skip roles above this level
     preferLevel: 'any',           // 'any' | 'intermediate' — RANK intermediate/II titles first, senior after (still allowed)

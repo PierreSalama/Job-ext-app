@@ -60,6 +60,10 @@ function inferInterval(n) {
 function parseCompensation(raw) {
   const miss = { max: null, min: null, currency: null, interval: null, known: false };
   if (raw == null) return miss;
+  // JobSpy hands ingest an OBJECT ({min,max,interval}); String() of it is "[object Object]", which
+  // has no digits, so the floor silently passed every JobSpy posting at ingest and only caught
+  // them later at dispatch. Read the object the same way as its stored JSON form.
+  if (typeof raw === 'object') { try { raw = JSON.stringify(raw); } catch { return miss; } }
 
   let s = String(raw).trim();
   if (!s || s === 'null' || s === '{}') return miss;

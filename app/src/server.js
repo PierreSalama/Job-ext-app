@@ -20,6 +20,8 @@ const workdayGate = require('./workday-gate');
 const { isNonAttemptSkip } = require('./apply-outcome');
 const watchlist = require('./watchlist');
 const salary = require('./salary');
+const payEstimate = require('./pay-estimate');
+const { roleFamily } = require('./role-family');
 const emailSweep = require('./email-sweep');
 const provider = require('./ai/provider');
 const prompts = require('./ai/prompts');
@@ -437,6 +439,18 @@ function jobFit(jobOrTitle, aa) {
       if (!matched) return { ok: false, reason: 'off-target: title matches none of your keywords' };
     }
   }
+  // PAY CHECK FOR IT / HYBRID ROLES (pay-estimate.js, Pierre 2 Dec 2026). Opt-in per family via
+  // autoApply.payCheckFamilies; LAST on purpose, so the cheap gates above reject first and no
+  // estimate is ever spent on a posting that would have failed anyway. `pending` means "no pay
+  // anywhere and no estimate yet": callers hold the job and estimate it, they do not discard it.
+  if (aa && Array.isArray(aa.payCheckFamilies) && aa.payCheckFamilies.length) {
+    const pay = payEstimate.decide(job, aa);
+    if (!pay.ok) {
+      return pay.pending
+        ? { ok: false, pending: true, reason: `pay check pending — ${pay.reason}` }
+        : { ok: false, reason: `below your salary floor — ${pay.reason}` };
+    }
+  }
   return { ok: true };
 }
 
@@ -491,6 +505,7 @@ function ingestDiscoveredJobs(source, jobs, { providerName = 'browser', batchId 
   // queue simply holds no one-click work, so every dispatch fast-skips and the node produces nothing.
   // Ingesting external postings then is what keeps it earning at a lower rate instead of idling.
   const easyApplyOnly = s.easyApplyOnly !== false && !db.easyApplyCooledDown() && !db.easyApplySupplyExhausted();
+  const payFamilies = Array.isArray(s.payCheckFamilies) ? s.payCheckFamilies : [];
   let enqueued = 0, rejected = 0, punished = 0, duplicates = 0;
   // WHY each posting was rejected, not just how many. Measured 2026-09-08: four ATS batches in a
   // row reported "found 20, accepted 0" and there was no way to tell whether the filters were
@@ -512,6 +527,7 @@ function ingestDiscoveredJobs(source, jobs, { providerName = 'browser', batchId 
       : /excluded location/.test(r) ? 'excluded-location'
       : /^outside /.test(r) ? 'outside-country'
       : /below your salary floor/.test(r) ? 'below-salary-floor'
+      : /^pay check pending/.test(r) ? 'pay-estimate-pending'
       : /matches none of your keywords/.test(r) ? 'title-keyword-miss'
       : r;
     rejectReasons[gate] = (rejectReasons[gate] || 0) + 1;
@@ -536,7 +552,22 @@ function ingestDiscoveredJobs(source, jobs, { providerName = 'browser', batchId 
 
   for (const jd of (Array.isArray(jobs) ? jobs : []).slice(0, 100)) {
     if (!jd || !jd.jobUrl) { noteReject('no job url'); continue; }
+    if (payFamilies.length && payFamilies.includes(roleFamily(jd.title)) && !jd.payEstimate) {
+      const est = payEstimate.cached(db, jd.jobUrl);
+      if (est) jd.payEstimate = est;
+    }
     const verdict = jobFit(jd, s);
+    if (verdict.pending) {
+      // No pay anywhere yet: estimate it in the background, then run THIS posting through the same
+      // intake again. Nothing is stored now, so nothing is lost if the estimate never arrives;
+      // the next discovery sweep simply asks again.
+      noteReject(verdict.reason);
+      payEstimate.kick({
+        db, run: (p) => provider.run({ ...p, jobId: null }), job: jd, log,
+        onDone: (withEst) => { try { ingestDiscoveredJobs(source, [withEst], { providerName, batchId }); } catch (e) { log.warn('pay-estimate re-ingest failed', e.message); } },
+      });
+      continue;
+    }
     if (!verdict.ok) { noteReject(verdict.reason); continue; }
     // Fix 5(b) + CONFIRMED ROOT CAUSE: in Easy-Apply-only mode, drop postings that are not
     // known/likely Easy Apply — non-LinkedIn boards AND the JobSpy LinkedIn 'unknown'/'external'
@@ -862,10 +893,22 @@ async function queueNext(force = false, skipHosts = null) {
     // excludeKeywords/seniority can be edited AFTER a job was queued; without this re-check the
     // old queue keeps dispatching jobs the user just excluded (e.g. ~140 staffing reposters).
     // This makes filter edits retroactive — they purge the standing queue on the next pump.
+    const payFams = Array.isArray(s.payCheckFamilies) ? s.payCheckFamilies : [];
+    if (payFams.length && payFams.includes(roleFamily(j.title))) {
+      const est = payEstimate.cached(db, j.jobUrl);
+      if (est) j.payEstimate = est;
+    }
     const fitNow = jobFit(j, s);
-    if (!fitNow.ok) {
+    if (!fitNow.ok && !fitNow.pending) {
       db.queuePatch(t.id, { state: 'skipped', lastError: `filtered: ${fitNow.reason}` });
       broadcast('queue.updated', { taskId: t.id, state: 'skipped' });
+      continue;
+    }
+    if (fitNow.pending) {
+      // Queued before its pay was checked (the family was switched on later). Hold it, never skip
+      // it: the estimate arrives in the background and the next pump decides.
+      payEstimate.kick({ db, run: (p) => provider.run({ ...p, jobId: j.id || null }), job: j, log });
+      passOver(t, j, 'pay-check: estimating pay before applying');
       continue;
     }
     // WORKDAY EMPLOYER GATE (workday-gate.js): a Workday job needs an account at that employer,
