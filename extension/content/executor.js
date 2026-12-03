@@ -32,6 +32,7 @@ import { ADVANCE_KEYWORDS, isAdvanceLabel, stripLoadingPrefix } from './lib/adva
 import { isLinkedInEasyApplyApplyUrl, isLinkedInApplyAdvanceLabel, deriveApplyRootFromAdvanceButton, shouldUseGenericOpenFallback, detectLinkedInExternalPosting, decideResumePage, isUploadResumeAffordanceLabel, pageRequiresResume, groundedEligibilityAnswer, isEligibilityScreeningQuestion, isReferralQuestion, referralDefaultAnswer, decideAnswerOrPark } from './lib/linkedin-apply.js';
 import { sitePack } from './sites/index.js';
 import { confirmSignalsMatched, findPackSubmitBroadened } from './lib/ats-drive.js';
+import { findKnockout } from './lib/knockout.js';
 
 const MAX_STEPS = 40;
 const STEP_TIMEOUT = 9000;
@@ -3661,6 +3662,26 @@ export async function run(task, context, helpers) {
         break;
       }
       continue;
+    }
+
+    // KNOCKOUT-NO SKIP (Pierre, 2 Dec 2026: "Skip poor matches"). Off unless the owner set
+    // autoApply.skipOnKnockoutNo. Checked on EVERY advance, after this page was filled: a required
+    // core-requirement question answered No (see lib/knockout.js) means a near-certain rejection,
+    // so the job is skipped with the question as the reason instead of spending an apply on it.
+    if (context?.skipOnKnockoutNo === true) {
+      let ko = null;
+      try {
+        const koRoot = btn.closest?.('dialog, [role="dialog"], form') || document;
+        ko = findKnockout(koRoot, { radioGroupLabel, selectGroupLabel });
+      } catch {}
+      if (ko) {
+        const why = `poor match - required question answered No: "${ko.question}"`;
+        logLine('warn', `knockout skip: ${why}`);
+        setStatus('Skipped - poor match');
+        report({ state: 'skipped', lastError: why, applyRoute: 'relevance', routeState: 'relevance_skip', transcriptAppend: { note: 'knockout skip: ' + why } });
+        finalState = 'skipped';
+        break;
+      }
     }
 
     // FINAL-submit recognition: the adapter's isSubmitHint wins for recognised ATS
