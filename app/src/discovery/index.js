@@ -6,6 +6,7 @@ const path = require('path');
 const db = require('../db');
 const safety = require('../safety');
 const volumeGates = require('../volume-gates');
+const extAts = require('../ext-ats');
 const { scope } = require('../logger');
 
 const log = scope('discovery');
@@ -283,11 +284,76 @@ function createDiscoveryService({ ingestJobs, broadcast = () => {}, runner = def
     }
   }
 
+  // EXTERNAL-ATS LANE (v11.166.0) - see ext-ats.js. A few JobSpy searches a day WITHOUT the Easy-Apply
+  // filter; only results whose direct apply URL is a Greenhouse/Lever/Ashby posting are kept, and they
+  // are ingested as that ATS's job so the AI lane applies on the form. Own budget, own gap.
+  async function maybeRunExternalAts(settings, force) {
+    const aa = settings.autoApply || {};
+    const cfg = extAts.settingsOf(aa);
+    let state = null;
+    try { state = db.kvGet('extAtsBudget'); } catch { state = null; }
+    const gate = extAts.budgetDecision(state, cfg);
+    if (!gate.ok) return { ok: false, reason: `ext-ats-${gate.reason}` };
+    const owned = (b) => {
+      try {
+        const sf = aa.safety;
+        if (sf && sf.enabled !== false && safety.isConfiguredPlatform(sf, b)) return String(safety.platformConfig(sf, b).role).toLowerCase() === 'primary';
+      } catch { /* unknown: allowed */ }
+      return true;
+    };
+    const bIdx = Number(db.kvGet('extAtsBoardIndex')) || 0;
+    const board = extAts.pickBoard(bIdx, owned, cfg.boards);
+    if (!board) return { ok: false, reason: 'ext-ats-no-board' };
+    const pIdx = Number(db.kvGet('extAtsPlannerIndex')) || 0;
+    const q = planner(settings, pIdx);
+    if (!q) return { ok: false, reason: 'ext-ats-no-keywords' };
+    db.kvSet('extAtsBoardIndex', bIdx + 1);
+    db.kvSet('extAtsPlannerIndex', q.nextIndex);
+    db.kvSet('extAtsBudget', extAts.spend(state));   // spent BEFORE the request: a crash still counts
+    const country = text(aa.country) || 'Canada';
+    const geo = text(q.location) || country;
+    const batch = db.discoveryBatchStart({ provider: 'jobspy-ext-ats', source: board, keyword: q.keyword, location: geo });
+    try {
+      const result = await runner({
+        source: board, keyword: q.keyword, location: geo, limit: 15,
+        hours_old: Number(aa.discovery?.hoursOld) || 168, country, remote: false, easy_apply: false,
+        fetch_direct: true, distance: Number(aa.discovery?.distanceMiles) || 0,
+      }, 150000);
+      const recs = ((result && result.jobs) || []).map((j) => normalizeJobSpyRecord(j, board)).filter(Boolean);
+      const atsJobs = extAts.toAtsJobs(recs, (u) => db.classifyAts(u));
+      let enq = 0, dup = 0, rej = 0;
+      const reasons = {};
+      for (const [src, group] of Object.entries(extAts.groupBySource(atsJobs))) {
+        const r = (await ingestJobs(src, group, { provider: 'jobspy-ext-ats', batchId: batch.id, force })) || {};
+        enq += r.enqueued || 0; dup += r.duplicates || 0; rej += r.rejected || 0;
+        for (const [k, v] of Object.entries(r.rejectReasons || {})) reasons[k] = (reasons[k] || 0) + v;
+      }
+      const done = db.discoveryBatchComplete(batch.id, {
+        status: recs.length ? 'ok' : 'empty', found: atsJobs.length, accepted: enq, duplicates: dup, rejected: rej,
+        diagnostics: { engine: 'python-jobspy', lane: 'external-ats', board, scanned: recs.length, atsHosted: atsJobs.length, rejectReasons: reasons },
+      });
+      broadcast('discovery.updated', { batch: done });
+      log.info(`external-ATS search ${board} "${q.keyword}" ${geo}: ${recs.length} results, ${atsJobs.length} on Greenhouse/Lever/Ashby, ${enq} queued`);
+      return { ok: true, board, scanned: recs.length, atsHosted: atsJobs.length, enqueued: enq };
+    } catch (e) {
+      const status = classifyProviderError(e?.message || e);
+      try { db.discoveryBatchComplete(batch.id, { status, found: 0, accepted: 0, duplicates: 0, rejected: 0, error: text(e?.message || e).slice(0, 300) }); } catch { /* best effort */ }
+      log.warn(`external-ATS search ${board} failed: ${status}`);
+      return { ok: false, reason: `ext-ats-${status}` };
+    }
+  }
+
   async function runTick({ force = false } = {}) {
     if (running) return { ok: false, reason: 'already-running' };
     const settings = db.getSettings();
     const aa = settings.autoApply || {};
     if (!force && (!aa.enabled || !aa.discovery?.enabled)) return { ok: false, reason: 'disabled' };
+    // External-ATS lane first: it has its own budget and gap, so none of the Easy-Apply gates below
+    // (queue-full, LinkedIn left to the browser, account budget) may hold it back.
+    running = true;
+    try { await maybeRunExternalAts(settings, force); }
+    catch (e) { log.warn('external-ATS lane error', e?.message || e); }
+    finally { running = false; }
     // SELF-THROTTLE (anti subprocess-storm): the idle-watchdog (main.js) pokes runTick every few
     // seconds whenever the queue is drained — and fast-failing applies keep it drained. Without a
     // time gate that spawns a JobSpy subprocess (×up to 3 boards) every few seconds, pinning the

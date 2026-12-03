@@ -70,6 +70,10 @@ def main():
         kwargs["hours_old"] = hours_old
         if request.get("remote"):
             kwargs["is_remote"] = True
+    # EXTERNAL-ATS LANE: LinkedIn only reports the company's direct apply URL (job_url_direct) when JobSpy
+    # opens each posting. Asked for by that lane alone, with a small results_wanted.
+    if request.get("fetch_direct") and source == "linkedin":
+        kwargs["linkedin_fetch_description"] = True
     if request.get("proxies"):
         kwargs["proxies"] = request["proxies"]
 

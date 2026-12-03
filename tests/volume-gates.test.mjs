@@ -130,7 +130,7 @@ async function tick() {
   return { res, sources };
 }
 
-test.before(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jat-vg-')); db.open(dir); grantSafetyHeadroom(); });
+test.before(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jat-vg-')); db.open(dir); grantSafetyHeadroom(); db.patchSettings({ autoApply: { discovery: { externalAts: false } } }); });   // v11.166.0: the external-ATS lane has its own tests (ext-ats.test.mjs)
 test.after(() => { try { db.close(); fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
 
 test('runTick: a full LinkedIn board no longer stops the Indeed search (per-board gate)', async () => {

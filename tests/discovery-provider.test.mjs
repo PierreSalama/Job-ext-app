@@ -30,7 +30,7 @@ function grantSafetyHeadroom() {
   db.patchSettings({ autoApply: { safety: { enabled: true, platforms } } });
 }
 
-test.before(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jat-disc-')); db.open(dir); grantSafetyHeadroom(); });
+test.before(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jat-disc-')); db.open(dir); grantSafetyHeadroom(); db.patchSettings({ autoApply: { discovery: { externalAts: false } } }); });   // v11.166.0: the external-ATS lane has its own tests (ext-ats.test.mjs)
 test.after(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
 
 test('JobSpy records normalize to the shared job contract without trusting Easy Apply', () => {

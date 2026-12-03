@@ -372,11 +372,28 @@ function foreignLocation(location, country) {
   return FOREIGN_MARKERS.test(loc) || US_STATE_MARKERS.test(loc);
 }
 
+// AI-LANE LEVEL CAP (v11.166.0, Pierre 3 Dec 2026: "Mid-level max"). Greenhouse/Lever/Ashby jobs go to the
+// AI lane, and on 3 Dec 15+ of its 24 runs were Senior roles the agent then refused. autoApply.atsSeniorityMax
+// caps ONLY those jobs; it can tighten seniorityMax, never loosen it. Unset = same cap as everything else.
+const ATS_LANE_SOURCES = new Set(['greenhouse', 'lever', 'ashby']);
+function levelCapFor(job, aa) {
+  const base = aa && aa.seniorityMax;
+  const atsCap = aa && aa.atsSeniorityMax;
+  if (!atsCap || SENIORITY_CAP[atsCap] === undefined) return base;
+  const src = String((job && job.source) || '').toLowerCase();
+  let host = '';
+  try { host = new URL(String((job && job.jobUrl) || '')).hostname.toLowerCase(); } catch { host = ''; }
+  const atsJob = ATS_LANE_SOURCES.has(src) || /(^|\.)(greenhouse\.io|lever\.co|ashbyhq\.com)$/.test(host);
+  if (!atsJob) return base;
+  return (SENIORITY_CAP[atsCap] < (SENIORITY_CAP[base] ?? 99)) ? atsCap : base;
+}
+
 function jobFit(jobOrTitle, aa) {
   const job = (jobOrTitle && typeof jobOrTitle === 'object') ? jobOrTitle : { title: jobOrTitle };
   const title = job.title || '';
-  const cap = SENIORITY_CAP[aa && aa.seniorityMax] ?? 99;
-  if (jobLevel(title) > cap) return { ok: false, reason: `above your level cap (${aa.seniorityMax})` };
+  const capName = levelCapFor(job, aa);
+  const cap = SENIORITY_CAP[capName] ?? 99;
+  if (jobLevel(title) > cap) return { ok: false, reason: `above your level cap (${capName})` };
   if (ACADEMIC_RE.test(String(title || ''))) return { ok: false, reason: 'academic/research role (postdoc/PhD/faculty) — off-target' };
   const t = String(title || '').toLowerCase();
   for (const kw of (aa && aa.excludeKeywords) || []) {
