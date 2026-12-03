@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const db = require('../db');
 const safety = require('../safety');
+const volumeGates = require('../volume-gates');
 const { scope } = require('../logger');
 
 const log = scope('discovery');
@@ -300,6 +301,10 @@ function createDiscoveryService({ ingestJobs, broadcast = () => {}, runner = def
     // the total queue ≥ refillBelow and STARVES fresh LinkedIn discovery (the high-volume Easy-Apply
     // source). Confirmed root cause of a 24h-run collapse: jobspy ran only 3× in 24h (9–11h gaps)
     // while the queue sat full of ATS jobs, so LinkedIn dribbled ~2/hr instead of its ~30/hr.
+    // PER-BOARD GATE (v11.165.0): due, dispatchable non-ATS rows counted per source, used after the
+    // boards are chosen (see volume-gates.js). discovery.perBoardGate=false restores the single gate.
+    const dueBySource = {};
+    let perBoardGate = false;
     if (!force) {
       const ATS_FEED_SOURCES = new Set(['greenhouse', 'lever', 'ashby']);
       // COOLDOWN: LinkedIn Easy-Apply is capped, so queued LinkedIn jobs CANNOT be dispatched — they
@@ -360,9 +365,11 @@ function createDiscoveryService({ ingestJobs, broadcast = () => {}, runner = def
           if (signedOutGate && src === 'linkedin') return false;    // stuck (signed out of LinkedIn)
           if (notThisNode(src)) return false;                       // role != primary — never dispatchable here
           if (t.scheduledAt && Date.parse(t.scheduledAt) > nowMs) return false;  // host wall / not due
+          dueBySource[src] = (dueBySource[src] || 0) + 1;
           return true;
         }).length;
-      if (jobspyQueued >= (aa.discovery?.refillBelow || 3)) return { ok: false, reason: 'queue-full' };
+      perBoardGate = aa.discovery?.perBoardGate !== false;
+      if (!perBoardGate && jobspyQueued >= (aa.discovery?.refillBelow || 3)) return { ok: false, reason: 'queue-full' };
     }
     // Board selection happens BEFORE combo selection: which boards a combo would scan on is needed
     // to test that combo for saturation (see isComboSaturated below), and board choice never depends
@@ -398,6 +405,17 @@ function createDiscoveryService({ ingestJobs, broadcast = () => {}, runner = def
       const nonLi = boards.filter((b) => b !== 'linkedin');
       if (nonLi.length) boards = nonLi;
     }
+    // Per-board refill gate first, so a full board reads as 'queue-full' whatever else is configured.
+    if (perBoardGate) {
+      const open = volumeGates.boardsWithRoom(boards, dueBySource, aa.discovery?.refillBelow || 3);
+      if (!open.length) return { ok: false, reason: 'queue-full' };
+      boards = open;
+    }
+    // LinkedIn is left to the extension's browser lane while Easy-Apply-only is in force: JobSpy's
+    // LinkedIn results are skipped as predicted external, so searching there only spent the account's
+    // LinkedIn search budget. discovery.jobspyLinkedIn=true restores it.
+    boards = volumeGates.jobspyBoards(boards, { easyApplyOnly: effEasyApplyOnly, jobspyLinkedIn: aa.discovery?.jobspyLinkedIn });
+    if (!boards.length) return { ok: false, reason: 'linkedin-left-to-browser' };
     const boardIndex = Number(db.kvGet('discoveryBoardIndex')) || 0;
     const selectedBoards = [];
     for (let i = 0; i < Math.min(3, boards.length); i++) selectedBoards.push(boards[(boardIndex + i) % boards.length]);

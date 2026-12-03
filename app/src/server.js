@@ -42,6 +42,7 @@ const localsetup = require('./localsetup');
 const fit = require('./fit');
 const sessionBridge = require('./session-bridge');
 const sessionSync = require('./session-sync');
+const volumeGates = require('./volume-gates');
 const { scope } = require('./logger');
 
 const log = scope('server');
@@ -754,6 +755,9 @@ async function queueNext(force = false, skipHosts = null) {
     }
   }
   if (!queued.length) return { task: null, reason: 'empty', concurrency };
+  // INDEED NEWEST FIRST (v11.165.0): Indeed rows trade places among themselves so the walk below meets
+  // the newest Indeed posting first; every other row keeps its place. See volume-gates.js.
+  queued = volumeGates.orderIndeedNewestFirst(queued, s);
   // Oldest-first (the list is DESC). Retire dead tasks instead of opening a tab for
   // them: a job can become 'submitted' (passive capture / Gmail / applied-sync /
   // manual apply) or be deleted AFTER it was queued, but the task stays 'queued'.
@@ -873,6 +877,14 @@ async function queueNext(force = false, skipHosts = null) {
     }
     if (s.easyApplyOnly !== false && String(j.source || '').toLowerCase() === 'glassdoor') {
       db.queuePatch(t.id, { state: 'skipped', lastError: 'Glassdoor is skipped in Easy-Apply-only mode (no reliable Easy Apply badge)' });
+      broadcast('queue.updated', { taskId: t.id, state: 'skipped' });
+      continue;
+    }
+    // STALE INDEED (v11.165.0): a posting first seen more than autoApply.indeedMaxAgeDays (default 21)
+    // ago is retired before a tab is opened - on 3 Dec most of them were external, no Easy Apply.
+    const staleInd = volumeGates.staleIndeed(j, t, s);
+    if (staleInd) {
+      db.queuePatch(t.id, { state: 'skipped', lastError: `skipped early: stale Indeed posting (first seen ${staleInd.age} days ago, limit ${staleInd.max})` });
       broadcast('queue.updated', { taskId: t.id, state: 'skipped' });
       continue;
     }

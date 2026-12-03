@@ -78,7 +78,7 @@ test('source-aware refill gate: a queue full of ATS jobs does NOT starve jobspy/
   db.patchSettings({ autoApply: {
     enabled: true, easyApplyOnly: true, keywords: ['developer'], boards: ['linkedin'],
     locations: ['Toronto'], country: 'Canada',
-    discovery: { enabled: true, intervalMinutes: 5, refillBelow: 3, perRunLimit: 10 },
+    discovery: { enabled: true, intervalMinutes: 5, refillBelow: 3, perRunLimit: 10, jobspyLinkedIn: true },   // v11.165.0: JobSpy LinkedIn is opt-in under Easy-Apply-only
   } });
   db.kvSet('discoveryPlannerIndex', 0); db.kvSet('discoveryBoardIndex', 0);
   // 5 direct-ATS (greenhouse) queued + 1 LinkedIn. Total (6) >= refillBelow(3) would trip the OLD
