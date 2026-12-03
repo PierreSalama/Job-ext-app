@@ -1166,6 +1166,9 @@ async function queueNext(force = false, skipHosts = null) {
         id: resume.id, name: resume.name, mime: resume.mime,
       } : null,
       aiConfidenceMin: s.aiAnswerConfidenceMin,
+      // Knockout-No skip (2 Dec 2026, Pierre: "Skip poor matches"): OFF unless autoApply.skipOnKnockoutNo
+      // is true. The executor then skips a job whose REQUIRED core-requirement question is honestly No.
+      skipOnKnockoutNo: s.skipOnKnockoutNo === true,
       // Fit filters the executor re-checks against the live job page (a manually
       // queued job can bypass the discovery gate; and only the page has the
       // "needs N years" requirement text).
