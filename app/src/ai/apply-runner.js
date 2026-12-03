@@ -23,7 +23,7 @@ const { runAgent } = require('./agent-loop');
 const sandbox = require('./tools/sandbox');
 const { makeBrowserTools } = require('./tools/browser');
 const { makeJatTools, ENGAGED } = require('./tools/jat');
-const { makeDocumentTools, AUTHORED_TEMPLATE } = require('./tools/documents');
+const { makeDocumentTools, candidateFileStem, AUTHORED_TEMPLATE } = require('./tools/documents');
 const factGate = require('../resume/fact-gate');
 const { makeEscalateTools } = require('./tools/escalate');
 const { makePolicy, wrapTools } = require('./guardrails');
@@ -119,6 +119,14 @@ function publicView(r) {
     startedAt: r.startedAt, steps: r.steps, running: !r.done,
     stopping: !!(r.signal && r.signal.aborted && !r.done),
   };
+}
+
+// The profile a run applies as: its own id, else the default, else the only one there is.
+function runProfile(profileId) {
+  try {
+    const ps = db.listProfiles();
+    return ps.find((p) => p.id === profileId) || ps.find((p) => p.isDefault) || ps[0] || null;
+  } catch { return null; }
 }
 
 function isRunning(profileId) {
@@ -302,6 +310,8 @@ async function start({
         // facts is refused, so the agent rewrites it instead of attaching it.
         // Every résumé it renders is kept and linked to this application (application_documents).
         ...makeDocumentTools({
+          // The résumé file is named for the person this run applies as (see candidateFileStem).
+          candidateName: candidateFileStem(runProfile(key)),
           facts: () => factGate.loadFactSources(db, { authoredPath: AUTHORED_TEMPLATE }).facts,
           record: (d) => recordResume(d, goalJob, rec),
         }).tools,

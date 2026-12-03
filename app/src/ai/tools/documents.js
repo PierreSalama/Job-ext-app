@@ -147,6 +147,18 @@ function renderPdf(htmlPath, pdfPath, { timeoutMs = 60000, attempts = 4 } = {}) 
   })();
 }
 
+// The tailored résumé's file name, from the profile the run applies as. It was a constant
+// 'PierreSalama', so on Dad's machine every résumé the agent wrote was PierreSalama_<company>.pdf.
+// The content was his, but the agent read the name and refused to submit: 9 of his 48 runs on
+// 1-3 Dec 2026 parked on "the resume is named for a different candidate". fullName first because
+// it carries the person's own casing ("pierre" / "salama" are stored lower-case on Pierre's node).
+function candidateFileStem(profile) {
+  const d = (profile && profile.data) || {};
+  const raw = String(d.fullName || [d.firstName, d.lastName].filter(Boolean).join(' ') || '').trim();
+  const stem = raw.split(/[^A-Za-z0-9\u00C0-\u024F]+/).filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join('');
+  return stem || 'Resume';
+}
+
 function makeDocumentTools(opts = {}) {
   const {
     root = APPLICATIONS_ROOT,
@@ -284,4 +296,4 @@ function makeDocumentTools(opts = {}) {
   return { tools, folderFor, resumeHead: () => resumeHead(template) };
 }
 
-module.exports = { makeDocumentTools, renderPdf, resumeHead, slugify, APPLICATIONS_ROOT, RESUME_TEMPLATE, BUNDLED_TEMPLATE, AUTHORED_TEMPLATE };
+module.exports = { makeDocumentTools, candidateFileStem, renderPdf, resumeHead, slugify, APPLICATIONS_ROOT, RESUME_TEMPLATE, BUNDLED_TEMPLATE, AUTHORED_TEMPLATE };
