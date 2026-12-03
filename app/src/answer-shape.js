@@ -435,22 +435,83 @@ function recallAllowed(askedQuestion, storedQuestion, storedAnswer, options) {
 // Deliberately narrow. Only forward-looking questions are checked. A date of birth, a graduation
 // date and a "today's date" field are all CORRECTLY in the past, and none of them match this.
 const START_DATE_Q_RX = /\b(?:start date|starting date|date you can start|available to (?:start|onboard|begin|join)|date available|availability date|first available|earliest (?:available )?(?:start|date)|desired start|ideal start|when can you start|date de d[\u00e9e]but)/i;
-// ISO only. A bare "03/04/2026" is ambiguous between March and April depending on the form's
-// locale, and guessing wrong turns a valid answer into a refused one, so those are left alone.
 const ISO_DATE_RX = /^\s*(\d{4})-(\d{2})-(\d{2})\s*$/;
+// Slash dates. "07/13/2026" was served live for "Date available" on 3 Dec 2026, five months past.
+// staleStartDate still judges ISO only (a bare "03/04/2026" is March or April by locale), but
+// rollStartDate below replaces a slash start date outright, so it no longer matters whether one is
+// past. Read month-first (the shape of every live slash row: US Indeed / Workday forms); a first
+// number over 12 can only be a day, so that order flips and the rolled date keeps it.
+const SLASH_DATE_RX = /^\s*(\d{1,2})\/(\d{1,2})\/(\d{4})\s*$/;
+const pad2 = (n) => String(n).padStart(2, '0');
+const isoOf = (t) => `${t.getFullYear()}-${pad2(t.getMonth() + 1)}-${pad2(t.getDate())}`;
+// -> { iso, format: 'iso' | 'mdy' | 'dmy' } or null
+function parseStartDate(answer) {
+  const s = String(answer == null ? '' : answer);
+  let m = ISO_DATE_RX.exec(s);
+  if (m) return { iso: `${m[1]}-${m[2]}-${m[3]}`, format: 'iso' };
+  m = SLASH_DATE_RX.exec(s);
+  if (!m) return null;
+  const a = Number(m[1]), b = Number(m[2]);
+  const dayFirst = a > 12;
+  const mm = dayFirst ? b : a, dd = dayFirst ? a : b;
+  if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return null;
+  return { iso: `${m[3]}-${pad2(mm)}-${pad2(dd)}`, format: dayFirst ? 'dmy' : 'mdy' };
+}
 function staleStartDate(question, answer, today = new Date()) {
   if (!START_DATE_Q_RX.test(String(question || ''))) return false;
-  const m = ISO_DATE_RX.exec(String(answer == null ? '' : answer));
-  if (!m) return false;
+  const d = parseStartDate(answer);
+  if (!d || d.format !== 'iso') return false;   // ISO only: see above
   // Compared as strings, so no timezone can move the boundary by a day.
-  const iso = `${m[1]}-${m[2]}-${m[3]}`;
   const t = today instanceof Date ? today : new Date(today);
-  const todayIso = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
-  return iso < todayIso;
+  return d.iso < isoOf(t);
+}
+
+// THE START DATE ROLLS. A stored date is true only on the day it was captured: on 3 Dec 2026
+// every one of Pierre's had passed, the gate above refused them all, and Indeed's "date available
+// (yyyy-mm-dd)" parked two applications at the final Submit in one evening. Refusing a stale date
+// only turned a wrong answer into no answer. The fact behind every one of those rows is the same,
+// the notice period, so the date is worked out whenever it is served: today + notice, in the
+// format the stored answer used. Pierre's call, 3 Dec 2026: "today + 2 weeks", for him and Dad.
+const DEFAULT_NOTICE_DAYS = 14;
+function noticeDaysFrom(text) {
+  const m = /(\d+|one|two|three|four)\s*(day|week|month)s?\b/i.exec(String(text || ''));
+  if (!m) return null;
+  const words = { one: 1, two: 2, three: 3, four: 4 };
+  const n = words[m[1].toLowerCase()] || Number(m[1]);
+  const unit = m[2].toLowerCase();
+  const days = unit === 'day' ? n : unit === 'week' ? n * 7 : n * 30;
+  return days > 0 && days <= 120 ? days : null;
+}
+function formatDate(t, format) {
+  if (format === 'mdy') return `${pad2(t.getMonth() + 1)}/${pad2(t.getDate())}/${t.getFullYear()}`;
+  if (format === 'dmy') return `${pad2(t.getDate())}/${pad2(t.getMonth() + 1)}/${t.getFullYear()}`;
+  return isoOf(t);
+}
+function startDateFrom(today = new Date(), noticeDays = DEFAULT_NOTICE_DAYS, format = 'iso') {
+  const t = today instanceof Date ? today : new Date(today);
+  const days = Number(noticeDays) > 0 ? Number(noticeDays) : DEFAULT_NOTICE_DAYS;
+  return formatDate(new Date(t.getFullYear(), t.getMonth(), t.getDate() + days), format);
+}
+// The format a date QUESTION asks for, when it says ("mm/dd/yyyy", "month day year").
+function askedDateFormat(question) {
+  const q = String(question || '').toLowerCase();
+  if (/dd\s*\/\s*mm/.test(q)) return 'dmy';
+  if (/mm\s*\/\s*dd|month\W+day\W+year/.test(q)) return 'mdy';
+  return 'iso';
+}
+const isStartDateQuestion = (q) => START_DATE_Q_RX.test(String(q || ''));
+// A stored DATE answering a start-date question comes back as today + notice, in its own format.
+// Anything else ("2 weeks from offer", a birth date, a graduation date) is returned untouched.
+function rollStartDate(question, answer, today = new Date(), noticeDays = DEFAULT_NOTICE_DAYS) {
+  if (!isStartDateQuestion(question)) return answer;
+  const d = parseStartDate(answer);
+  if (!d) return answer;
+  return startDateFrom(today, noticeDays, d.format);
 }
 module.exports = {
   isHeardAboutQuestion,
   staleStartDate,
+  parseStartDate, rollStartDate, startDateFrom, noticeDaysFrom, askedDateFormat, isStartDateQuestion, DEFAULT_NOTICE_DAYS,
   brandTokens, brandConflict, isBrandToken,
   questionShape, operativeClause,
   looksYesNo, isYes, isNo, looksDate, looksNumeric, looksLocation,

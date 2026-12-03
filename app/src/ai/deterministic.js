@@ -580,6 +580,19 @@ function answerRaw(question, ctx = {}) {
     return result('Yes', 0.8, options);
   }
 
+  // ---------- START DATE AS A DATE: today + notice ----------
+  // "date available (yyyy-mm-dd)", "earliest start date": a date field refuses "2 weeks", and on
+  // 3 Dec 2026 that parked Indeed applications at the final Submit. The answer is today + his
+  // notice period (the profile's, else 2 weeks; Pierre's call, 3 Dec), in the format asked for.
+  // Only a question that asks for a date FORMAT ("yyyy-mm-dd", "mm/dd", Indeed's "date available")
+  // gets one; free text ("what is your earliest start date?") keeps "2 weeks from offer" below, and
+  // a list of options is left to the text answers too.
+  if (shape.isStartDateQuestion(q) && /yyyy|mm\s*\/\s*dd|dd\s*\/\s*mm|month\W+day\W+year|\bdate available\b|\bavailability date\b/.test(lc) && !(Array.isArray(options) && options.length)) {
+    const d = pdata(profile);
+    const days = shape.noticeDaysFrom(firstNonEmpty(d.noticePeriod, d.availability)) || shape.DEFAULT_NOTICE_DAYS;
+    return result(shape.startDateFrom(new Date(), days, shape.askedDateFormat(q)), 0.8, options);
+  }
+
   // ---------- START DATE / NOTICE PERIOD (reasonable defaults) ----------
   if (/\b(start date|available to start|availability|when can you start|notice period|how much notice|earliest start)\b/.test(lc)) {
     const d = pdata(profile);

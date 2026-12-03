@@ -1116,7 +1116,11 @@ async function queueNext(force = false, skipHosts = null) {
   // ...and the same for a start date that has already passed. Thirteen live rows held one. This
   // bundle is the path with no recall in it, so recallOk's copy of the rule never runs here.
   const staleDate = (f) => answerShape.staleStartDate(f.label || f.key || '', f.value);
-  const harvestedAll = db.profileFieldList(profileId).filter((f) => f.value);
+  // Since 3 Dec 2026 a stored start DATE is not withheld but served as today + notice
+  // (answer-shape.rollStartDate), so staleDate below only ever sees rolled, current dates.
+  const nDays = (() => { const n = Number(s.autoApply && s.autoApply.noticeDays); return n > 0 && n <= 120 ? n : answerShape.DEFAULT_NOTICE_DAYS; })();
+  const harvestedAll = db.profileFieldList(profileId).filter((f) => f.value)
+    .map((f) => { const v = answerShape.rollStartDate(f.label || f.key || '', f.value, new Date(), nDays); return v === f.value ? f : { ...f, value: v }; });
   const harvested = harvestedAll.filter((f) => !db.isHighStakesQuestion(f.label || f.key || '') && !belowFloor(f) && !staleDate(f));
   const withheld = harvestedAll.length - harvested.length;
   if (withheld) log.info(`autofill bundle: withheld ${withheld} harvested answer(s) (work authorisation, self-ID, below the salary floor, or a start date already past) from ${job.company || 'this job'}`);

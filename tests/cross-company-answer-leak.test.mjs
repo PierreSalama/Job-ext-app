@@ -85,23 +85,26 @@ test("a Robinhood-stored answer is never recalled for 1Password's version of it"
   assert.equal(hit, null, `must not recall Robinhood's answer (${hit && hit.answer})`);
 });
 
-test('a start date that has passed is refused even for the right company', () => {
-  // The company gate and the stale-date gate are independent, and this is the corner where they
+test('a start date that has passed is served rolled (today + notice) for the right company', () => {
+  // The company gate and the start-date rule are independent, and this is the corner where they
   // meet: Geotab asking its own question, with an answer that has simply gone out of date.
+  // Until 3 Dec 2026 that was refused, which parked the application; since then a stored start
+  // date is served as today + notice (answer-shape.rollStartDate, Pierre's call).
   // A question of its own, so this cannot overwrite the shared Geotab row the next test reads.
-  // The first draft reused it and broke that test instead, which is a fair warning about how much
-  // state these share.
   const Q = 'What is your earliest available start date at Geotab?';
   db.qaRecord({ profileId: pid, question: Q, answer: '2026-07-20', source: 'greenhouse' });
   const hit = db.qaLookup(pid, Q);
-  assert.equal(hit, null, 'right company, but the date is in the past');
+  assert.ok(hit, 'right company: answered, not parked');
+  assert.equal(hit.answer, shape.rollStartDate(Q, '2026-07-20', new Date(), shape.DEFAULT_NOTICE_DAYS));
+  assert.equal(hit.rolledFrom, '2026-07-20');
 });
 
 test('the SAME company still recalls its own answer (the gate is not a blanket refusal)', () => {
   for (const [q, a] of GEOTAB) {
     const hit = db.qaLookup(pid, q);
     assert.ok(hit, `Geotab must still answer its own question: ${q}`);
-    assert.equal(hit.answer, a);
+    // a start date comes back rolled to today + notice; everything else verbatim
+    assert.equal(hit.answer, shape.rollStartDate(q, a, new Date(), shape.DEFAULT_NOTICE_DAYS));
   }
   // and a light paraphrase of a Geotab question still reaches the Geotab answer
   const para = db.qaLookup(pid, 'Do you currently work for a reseller or partner of Geotab?');

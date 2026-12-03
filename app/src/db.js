@@ -2605,8 +2605,9 @@ function recallOk(asked, row, opts) {
     // A START DATE IN THE PAST IS ALWAYS WRONG. Thirteen live rows held one, every one servable,
     // because the shape gate asks whether a date answers a date question and it does. See
     // answer-shape.staleStartDate; it is deliberately narrow, so a birth date and a graduation date
-    // are untouched.
-    if (answerShape.staleStartDate(asked, row.answer != null ? row.answer : row.value)) {
+    // are untouched. Since 3 Dec 2026 a stored start DATE is served rolled (today + notice, see
+    // answer-shape.rollStartDate), so it is judged as it will be served.
+    if (answerShape.staleStartDate(asked, answerShape.rollStartDate(asked, row.answer != null ? row.answer : row.value, new Date(), noticeDays()))) {
       log.info(`recall: refusing a start date that has already passed — "${String(asked).slice(0, 60)}"`);
       return false;
     }
@@ -2614,7 +2615,21 @@ function recallOk(asked, row, opts) {
   } catch { return true; }   // a guard must never take down the lookup
 }
 
+// Notice period in days for rolling start dates: settings.autoApply.noticeDays, else 14.
+function noticeDays() {
+  try { const n = Number(getSettings().autoApply.noticeDays); if (n > 0 && n <= 120) return n; } catch { /* unset */ }
+  return answerShape.DEFAULT_NOTICE_DAYS;
+}
+// A stored start DATE is served as today + notice (answer-shape.rollStartDate), at both recall paths.
+function rollRow(question, row, key) {
+  if (!row || row[key] == null) return row;
+  const rolled = answerShape.rollStartDate(question, row[key], new Date(), noticeDays());
+  return rolled === row[key] ? row : { ...row, [key]: rolled, rolledFrom: row[key] };
+}
 function qaLookup(profileId, question, cache, opts) {
+  return rollRow(question, qaLookupRaw(profileId, question, cache, opts), 'answer');
+}
+function qaLookupRaw(profileId, question, cache, opts) {
   const qn = normalizeQuestion(question);
   if (!qn || !profileId) return null;
   const c = cache ? cache.qa(profileId) : null;
@@ -2805,6 +2820,9 @@ function profileFieldSet(id, { value, locked, label }) {
 function profileFieldDelete(id) { return (run('DELETE FROM profile_fields WHERE id = ?', [id])?.changes ?? 0) > 0; }
 
 function profileFieldLookup(profileId, question, cache, opts) {
+  return rollRow(question, profileFieldLookupRaw(profileId, question, cache, opts), 'value');
+}
+function profileFieldLookupRaw(profileId, question, cache, opts) {
   const qn = normalizeQuestion(question);
   if (!qn || !profileId) return null;
   const c = cache ? cache.pf(profileId) : null;
