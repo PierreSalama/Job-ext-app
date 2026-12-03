@@ -5219,7 +5219,10 @@ function queueRunStats() {
     `SELECT COUNT(*) AS n FROM auto_apply_tasks
      WHERE state IN ('done','awaiting_review','failed','skipped','parked','awaiting_input')
        AND updated_at >= ?
-       AND COALESCE(last_error,'') NOT LIKE 'skipped early:%'`,   // retired before dispatch (v11.161.0): no tab was opened
+       AND COALESCE(last_error,'') NOT LIKE 'skipped early:%'   -- retired before dispatch (v11.161.0): no tab was opened
+       AND COALESCE(last_error,'') NOT LIKE 'filtered:%'        -- intake / pre-dispatch filter: no tab
+       AND COALESCE(last_error,'') NOT LIKE 'retired %'         -- bulk backlog clean-ups (3 Dec): no tab
+       AND COALESCE(last_error,'') NOT LIKE 'duplicate role:%'`, // lane-partition rule 7: no tab. Measured 3 Dec: Dad stopped at 150/150 with 46 rows that never opened a tab
     [dayAgo]).n;
   const lastRun = get(
     `SELECT MAX(updated_at) AS t FROM auto_apply_tasks WHERE state IN ('done','awaiting_review','failed')`).t;

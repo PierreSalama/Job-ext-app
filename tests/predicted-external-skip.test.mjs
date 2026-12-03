@@ -99,6 +99,18 @@ test('early skips do not count toward the soft daily cap (dispatchedDay)', () =>
   assert.equal(db.queueRunStats().dispatchedDay, before + 1, 'a real dispatched skip still counts');
 });
 
+test('filtered, retired and duplicate-role rows opened no tab either, so they do not count (Dad, 3 Dec)', () => {
+  const before = db.queueRunStats().dispatchedDay;
+  for (const why of ['filtered: above your level cap (mid)', 'retired 3 Dec: stale Indeed backlog (posted 30+ days ago)', 'duplicate role: acme|developer']) {
+    const j = job(); const t = db.queueAdd(j.id, { mode: 'auto' });
+    db.queuePatch(t.id, { state: 'skipped', lastError: why });
+  }
+  assert.equal(db.queueRunStats().dispatchedDay, before, 'none of these opened a tab');
+  const j = job(); const t = db.queueAdd(j.id, { mode: 'auto' });
+  db.queuePatch(t.id, { state: 'failed', lastError: 'stuck on a step (page stopped advancing)' });
+  assert.equal(db.queueRunStats().dispatchedDay, before + 1, 'a real dispatched failure still counts');
+});
+
 test('early skips neither trigger nor mask the supply-exhaustion fallback', () => {
   // 12 real "no Easy Apply" dispatch skips = exhausted.
   for (let k = 0; k < 12; k++) {
