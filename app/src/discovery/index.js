@@ -320,7 +320,8 @@ function createDiscoveryService({ ingestJobs, broadcast = () => {}, runner = def
         fetch_direct: true, distance: Number(aa.discovery?.distanceMiles) || 0,
       }, 150000);
       const recs = ((result && result.jobs) || []).map((j) => normalizeJobSpyRecord(j, board)).filter(Boolean);
-      const atsJobs = extAts.toAtsJobs(recs, (u) => db.classifyAts(u));
+      const wdOn = !!require('../workday-gate').standingOk(settings) && aa.discovery?.externalAtsWorkday !== false;
+      const atsJobs = extAts.toAtsJobs(recs, (u) => db.classifyAts(u), { workday: wdOn });
       let enq = 0, dup = 0, rej = 0;
       const reasons = {};
       for (const [src, group] of Object.entries(extAts.groupBySource(atsJobs))) {

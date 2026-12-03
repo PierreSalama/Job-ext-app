@@ -75,7 +75,9 @@ function pickBoard(index, allowed, boards = DEFAULT_BOARDS) {
 
 // Turn normalized JobSpy records into ATS jobs. classify(url) -> { ats, companyKey } (db.classifyAts).
 // Keeps only records whose DIRECT apply URL is a Greenhouse/Lever/Ashby posting; drops the rest.
-function toAtsJobs(records, classify) {
+// opts.workday (3 Dec 2026): also keep Workday postings (source 'workday'), only when Pierre's standing OK
+// for Workday account prep is on. They are never given to the AI lane: the extension prepares the account.
+function toAtsJobs(records, classify, opts = {}) {
   const out = [];
   const seen = new Set();
   for (const r of Array.isArray(records) ? records : []) {
@@ -84,7 +86,7 @@ function toAtsJobs(records, classify) {
     let cls = null;
     try { cls = classify(direct); } catch { cls = null; }
     const ats = cls && String(cls.ats || '').toLowerCase();
-    if (!ats || !EXT_ATS.has(ats) || !cls.companyKey) continue;
+    if (!ats || !(EXT_ATS.has(ats) || (opts.workday && ats === 'workday')) || !cls.companyKey) continue;
     if (seen.has(direct)) continue;
     seen.add(direct);
     out.push({

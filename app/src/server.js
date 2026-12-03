@@ -375,7 +375,7 @@ function foreignLocation(location, country) {
 // AI-LANE LEVEL CAP (v11.166.0, Pierre 3 Dec 2026: "Mid-level max"). Greenhouse/Lever/Ashby jobs go to the
 // AI lane, and on 3 Dec 15+ of its 24 runs were Senior roles the agent then refused. autoApply.atsSeniorityMax
 // caps ONLY those jobs; it can tighten seniorityMax, never loosen it. Unset = same cap as everything else.
-const ATS_LANE_SOURCES = new Set(['greenhouse', 'lever', 'ashby']);
+const ATS_LANE_SOURCES = new Set(['greenhouse', 'lever', 'ashby', 'workday']);   // workday: 3 Dec 2026, the account-prep lane
 function levelCapFor(job, aa) {
   const base = aa && aa.seniorityMax;
   const atsCap = aa && aa.atsSeniorityMax;
@@ -383,7 +383,7 @@ function levelCapFor(job, aa) {
   const src = String((job && job.source) || '').toLowerCase();
   let host = '';
   try { host = new URL(String((job && job.jobUrl) || '')).hostname.toLowerCase(); } catch { host = ''; }
-  const atsJob = ATS_LANE_SOURCES.has(src) || /(^|\.)(greenhouse\.io|lever\.co|ashbyhq\.com)$/.test(host);
+  const atsJob = ATS_LANE_SOURCES.has(src) || /(^|\.)(greenhouse\.io|lever\.co|ashbyhq\.com|myworkdayjobs\.com|myworkdaysite\.com)$/.test(host);
   if (!atsJob) return base;
   return (SENIORITY_CAP[atsCap] < (SENIORITY_CAP[base] ?? 99)) ? atsCap : base;
 }
@@ -831,7 +831,9 @@ async function queueNext(force = false, skipHosts = null) {
     if (passedOver.length < 40) passedOver.push({ taskId: t.id, source: (j && j.source) || '', why });
   };
   let siteDeferred = false;
-  let workdayDeferred = false;   // a Workday job waited on its employer's OK / sign-in (workday-gate.js)
+  let workdayDeferred = false;
+  const wdByTask = new Map();       // task id -> workdayGate.decide() for the Workday jobs that may go out
+  const wdPrepTenants = new Set();  // one prepare-account task per employer per pick   // a Workday job waited on its employer's OK / sign-in (workday-gate.js)
   let siteGapDeferred = false;
   let siteGapNextAt = null;
   // PER-SITE in-flight COUNT (not a boolean) + per-site last-start clock — drives the cap +
@@ -946,8 +948,16 @@ async function queueNext(force = false, skipHosts = null) {
     // WORKDAY EMPLOYER GATE (workday-gate.js): a Workday job needs an account at that employer,
     // which needs Pierre's OK and his own sign-in. Until the employer is signed in, hold the job
     // queued (never skip it). Not force-bypassable: "run now" cannot create an account either.
-    const wdHold = workdayGate.holdReason(j, db.getSettings());
-    if (wdHold) { workdayDeferred = true; passOver(t, j, wdHold); continue; }
+    // 3 Dec 2026: under Pierre's standing OK a Workday job may go out in PREPARE-ACCOUNT mode: the
+    // extension opens the employer's Create Account page, fills only the email and parks it for his 3
+    // clicks in Nexus Pulse (Chrome's suggested password, "I agree", Create Account).
+    const wd = workdayGate.decide(j, db.getSettings());
+    if (wd.action === 'hold') { workdayDeferred = true; passOver(t, j, wd.reason); continue; }
+    if (wd.action === 'prepare-account') {
+      if (wdPrepTenants.has(wd.tenant)) { workdayDeferred = true; passOver(t, j, `workday-create: one ${wd.label} account page at a time`); continue; }
+      wdPrepTenants.add(wd.tenant);
+    }
+    if (wd.action !== 'none') wdByTask.set(t.id, wd);
     if (cooledDown && !db.easyApplyEligible(j)) { easyApplyDeferred = true; passOver(t, j, 'easyapply-cooldown: LinkedIn job held while the daily cap is spent'); continue; }
     // SIGNED OUT: a signed-out browser cannot apply on LinkedIn, so dispatching LinkedIn jobs would
     // only generate sign-in-wall requests. Hold them (not skip — they are perfectly good jobs) and
@@ -1051,6 +1061,11 @@ async function queueNext(force = false, skipHosts = null) {
   candidates.sort((a, b) => (b.rank - a.rank) || (a.order - b.order));
   let task = candidates[0].t, job = candidates[0].j;
   if (!task) return { task: null, reason: 'empty', concurrency };
+  const wdSel = wdByTask.get(task.id) || null;
+  if (wdSel && wdSel.action === 'prepare-account') {
+    try { const p = workdayGate.prepareDispatchPatch(db.getSettings(), wdSel.tenant, { label: wdSel.label }); if (p.ok) db.patchSettings(p.patch); } catch { /* best effort: the in-flight mark only prevents a duplicate page */ }
+    log.info(`workday: preparing the ${wdSel.label} ${wdSel.step === 'sign-in' ? 'Sign In' : 'Create Account'} page for task ${task.id}`);
+  }
 
   // Honour the explicit picks from the Auto-apply page; fall back to the
   // source-matched profile, then to one DERIVED from learned answers (so it
@@ -1163,6 +1178,13 @@ async function queueNext(force = false, skipHosts = null) {
       job,
       profile: profile || null,
       profileId,
+      // WORKDAY (workday-gate.js): null for every other job. prepare-account = open Create Account (or
+      // Sign In when the account exists), fill ONLY the email, mark the tab for Nexus Pulse and park.
+      // Never the password, the terms box or the Create button: those are Pierre's 3 clicks.
+      workday: wdSel ? {
+        mode: wdSel.action, step: wdSel.step || null, tenant: wdSel.tenant, label: wdSel.label,
+        email: wdSel.action === 'prepare-account' ? String((profile && profile.email) || '').trim() : '',
+      } : null,
       bringToFront: !!s.bringToFrontToHydrate,   // SW focuses the apply window so an occluded page isn't throttled
       frontToHydrate: s.frontToHydrate !== false,  // reactive front-until-hydrated when the apply tab reports itself occluded (default ON)
       // HOLD THE WALL FOR PIERRE (2 Dec 2026). The executor gave a Cloudflare check 30 s before parking unless someone
@@ -2443,17 +2465,33 @@ async function handle(req, res, parsed) {
     return sendJson(res, 200, {
       ok: true,
       employers: (settings.autoApply && settings.autoApply.workday && settings.autoApply.workday.employers) || {},
+      standingOk: workdayGate.standingOk(settings),
       cards: workdayGate.employerCards(queued, settings),
     });
   }
-  if (req.method === 'POST' && (jm = m(/^\/workday\/employers\/([a-z0-9-]+)\/(approve|signed-in|signed-out)$/))) {
+  // Pierre's standing OK for account prep (3 Dec 2026). Must say who gave it; {on:false} withdraws it.
+  if (req.method === 'POST' && pathname === '/workday/standing-ok') {
+    const body = await readJson(req);
+    const r = workdayGate.standingOkPatch(db.getSettings(), { by: body.by, on: body.on !== false });
+    if (!r.ok) return sendJson(res, 409, { ok: false, error: r.error });
+    if (r.patch) db.patchSettings(r.patch);
+    log.info(`workday standing OK ${body.on === false ? 'withdrawn' : 'on'}${body.by ? ` by ${String(body.by).slice(0, 60)}` : ''}`);
+    return sendJson(res, 200, { ok: true, standingOk: workdayGate.standingOk(db.getSettings()), unchanged: !!r.unchanged });
+  }
+  if (req.method === 'POST' && (jm = m(/^\/workday\/employers\/([a-z0-9-]+)\/(approve|signed-in|signed-out|prepared|prepare-failed|verify)$/))) {
     const body = await readJson(req);
     const settings = db.getSettings();
     const r = jm[2] === 'approve'
       ? workdayGate.approvePatch(settings, jm[1], { label: body.label, by: body.by })
       : jm[2] === 'signed-in'
         ? workdayGate.signedInPatch(settings, jm[1], { evidence: body.evidence })
-        : workdayGate.signedOutPatch(settings, jm[1], {});
+        : jm[2] === 'prepared'
+          ? workdayGate.preparedPatch(settings, jm[1], { email: body.email, label: body.label })
+          : jm[2] === 'prepare-failed'
+            ? workdayGate.prepareFailedPatch(settings, jm[1], { why: body.why })
+            : jm[2] === 'verify'
+              ? workdayGate.verifyPatch(settings, jm[1], {})
+              : workdayGate.signedOutPatch(settings, jm[1], {});
     if (!r.ok) return sendJson(res, 409, { ok: false, error: r.error });
     if (r.patch) db.patchSettings(r.patch);
     log.info(`workday employer ${jm[1]} ${jm[2]}${r.unchanged ? ' (unchanged)' : ''}${body.by ? ` by ${String(body.by).slice(0, 60)}` : ''}`);

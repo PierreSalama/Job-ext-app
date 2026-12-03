@@ -43,7 +43,8 @@ test('a Workday job waits for an OK, then for a sign-in, then goes', () => {
   assert.equal(ok.ok, true);
   s = merge(s, ok.patch);
   assert.equal(g.employerState(s, 'ledcor').state, 'approved');
-  assert.match(g.holdReason({ jobUrl: LEDCOR }, s), /^workday-signin: Ledcor is OK'd but not signed in/);
+  assert.equal(g.holdReason({ jobUrl: LEDCOR }, s), null, '3 Dec: an OK sends one job out to prepare the account');
+  assert.equal(g.decide({ jobUrl: LEDCOR }, s).action, 'prepare-account');
   const si = g.signedInPatch(s, 'ledcor', { at: '2026-12-02T10:00:00Z', evidence: 'account menu visible' });
   assert.equal(si.ok, true);
   s = merge(s, si.patch);
@@ -84,7 +85,7 @@ test('an expired session goes back to approved, never to none', () => {
   const r = g.signedOutPatch(s, 'ledcor', { at: '2026-12-03T00:00:00Z' });
   const after = merge(s, r.patch);
   assert.equal(g.employerState(after, 'ledcor').state, 'approved');
-  assert.match(g.holdReason({ jobUrl: LEDCOR }, after), /^workday-signin/);
+  assert.deepEqual([g.decide({ jobUrl: LEDCOR }, after).action, g.decide({ jobUrl: LEDCOR }, after).step], ['prepare-account', 'sign-in']);
   assert.equal(g.signedOutPatch(withEmployers({}), 'ledcor').unchanged, true);
 });
 
@@ -104,8 +105,8 @@ test('employerCards: one card per employer, never per job, and none once signed 
   const cards = g.employerCards(rows, s);
   assert.deepEqual(cards.map((c) => [c.tenant, c.state, c.jobs, c.action]), [
     ['ledcor', 'none', 2, 'ok-account'],
-    ['slihrms', 'approved', 1, 'sign-in'],
+    ['slihrms', 'approved', 1, 'create-account'],
   ]);
-  assert.match(cards[0].prompt, /You create the account and type the password yourself/);
+  assert.match(cards[0].prompt, /You create the account and Chrome saves the password/);
   assert.deepEqual(cards[0].examples, ['Project Manager, Infrastructure', 'Construction Manager']);
 });
