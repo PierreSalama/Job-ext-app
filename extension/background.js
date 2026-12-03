@@ -419,6 +419,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'api-call':
       respond(api.call(msg.method || 'GET', msg.path, msg.body, msg.timeoutMs));
       return true;
+    case 'workday-account-finished': {
+      // The prepared Workday page turned into a signed-in session: the app has re-queued the employer's
+      // jobs, which run in the apply window. Close this page after a moment.
+      const id = sender && sender.tab && sender.tab.id;
+      if (id != null) setTimeout(() => { chrome.tabs.remove(id).catch(() => {}); }, 4000);
+      sendResponse({ ok: true });
+      return;
+    }
     case 'teach-screenshot':
       // Teach Mode (Teach & Correct T2): capture the visible tab, hand the full PNG +
       // the apply-form rect to the app, which crops + saves + records the screenshot and
@@ -2041,6 +2049,16 @@ async function launchOne(task, context) {
     // guard - otherwise the breaker would clear itself on the very evidence that tripped it.
     if (result.everHadForm === true && result.parkReason !== 'bot_challenge') {
       try { await noteHostBehaved(hostOfUrl(url)); } catch { /* never fail an application over bookkeeping */ }
+    }
+    // WORKDAY ACCOUNT PAGE (3 Dec 2026): the executor prepared a Create Account / Sign In page for Pierre's
+    // clicks in Nexus Pulse. Give it a window of its own (BotView reads the ACTIVE tab's title of a window,
+    // and the next job would otherwise take this tab over), and take it out of reuse and the reaper.
+    if (result?.keepTabForHuman && tab) {
+      untrackAaTab(tab.id);
+      if (aaReuseTabId === tab.id) { aaReuseTabId = null; try { chrome.storage?.local?.set?.({ [AA_REUSE_TAB_KEY]: null }); } catch {} }
+      try { await chrome.windows.create({ tabId: tab.id, focused: false, state: 'normal' }); } catch {}
+      try { await chrome.tabs.update(tab.id, { autoDiscardable: false }); } catch {}
+      return finalState;
     }
     if (['done', 'skipped', 'failed', 'parked', 'awaiting_input'].includes(finalState)) {
       // reuse (serial): KEEP the warm tab — the next job navigates it, preserving the Cloudflare

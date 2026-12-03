@@ -2494,8 +2494,20 @@ async function handle(req, res, parsed) {
               : workdayGate.signedOutPatch(settings, jm[1], {});
     if (!r.ok) return sendJson(res, 409, { ok: false, error: r.error });
     if (r.patch) db.patchSettings(r.patch);
-    log.info(`workday employer ${jm[1]} ${jm[2]}${r.unchanged ? ' (unchanged)' : ''}${body.by ? ` by ${String(body.by).slice(0, 60)}` : ''}`);
-    return sendJson(res, 200, { ok: true, employer: workdayGate.employerState(db.getSettings(), jm[1]), unchanged: !!r.unchanged });
+    // Signed in (Pierre finished the account page, or a session was seen): every Workday job at this
+    // employer that parked on its account goes back in the queue.
+    let requeued = 0;
+    if (jm[2] === 'signed-in') {
+      for (const t of db.queueList({ state: 'awaiting_input' })) {
+        if (!/^workday_account_(prepared|required)$/.test(String(t.parkReason || ''))) continue;
+        const jj = t.job || db.getJob(t.jobId) || {};
+        if (workdayGate.workdayTenantOf(jj.jobUrl) !== jm[1]) continue;
+        if (db.queuePatch(t.id, { state: 'queued', parkReason: null, pendingQuestions: [], lastError: null, transcriptAppend: { note: `workday: signed in at ${jm[1]}, back in the queue` } })) requeued++;
+      }
+      if (requeued) broadcast('queue.updated', { reason: 'workday-signed-in', requeued });
+    }
+    log.info(`workday employer ${jm[1]} ${jm[2]}${requeued ? ` (${requeued} job(s) re-queued)` : ''}${r.unchanged ? ' (unchanged)' : ''}${body.by ? ` by ${String(body.by).slice(0, 60)}` : ''}`);
+    return sendJson(res, 200, { ok: true, employer: workdayGate.employerState(db.getSettings(), jm[1]), unchanged: !!r.unchanged, requeued });
   }
   // Auto-apply outcome history (the "submissions data" view): ?days=N[&state=]
   if (req.method === 'GET' && pathname === '/auto-apply/history') {

@@ -144,6 +144,15 @@
     sentinel.observe(document.documentElement, { childList: true, subtree: true });
   } catch {}
 
+  // Workday account page left for Pierre (3 Dec 2026): Workday can reload the tab on Create Account, which
+  // drops the executor's watcher. If a prepare left its note in this tab, carry on watching.
+  try {
+    if (IS_TOP && /(^|\.)myworkday(jobs|site)\.com$/.test(location.hostname) && sessionStorage.getItem('jat11.wdAccount')) {
+      const send = (msg) => new Promise((res) => { try { chrome.runtime.sendMessage(msg, res); } catch { res(null); } });
+      import(chrome.runtime.getURL('content/lib/workday-account.js')).then((m) => m.resumeIfPending({ send })).catch(() => {});
+    }
+  } catch {}
+
   // initial
   maybeBoot('load');
 })();

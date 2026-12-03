@@ -33,6 +33,7 @@ import { isLinkedInEasyApplyApplyUrl, isLinkedInApplyAdvanceLabel, deriveApplyRo
 import { sitePack } from './sites/index.js';
 import { confirmSignalsMatched, findPackSubmitBroadened } from './lib/ats-drive.js';
 import { findKnockout } from './lib/knockout.js';
+import { prepareAccountPage, watchAccountPage, openSignedInApplication } from './lib/workday-account.js';
 
 const MAX_STEPS = 40;
 const STEP_TIMEOUT = 9000;
@@ -1551,6 +1552,45 @@ export async function run(task, context, helpers) {
   // BEFORE driving — this REPLACES the old generic 40× "Apply" loop AND the prior
   // over-eager fail-fast. Workday allows driving ONLY when a signed-in session form is
   // already up (pack.shouldPark() === false); iCIMS/Taleo always park.
+  // ---- Workday account prep (3 Dec 2026, Pierre's standing OK; context.workday from /queue/next) ----
+  // prepare-account: walk to the employer's Create Account page (Sign In when the account exists),
+  // fill ONLY the email, rename the tab for Nexus Pulse and park; he does the 3 clicks there. Never a
+  // password, the terms box or the Create button. apply: open the signed-in application so the
+  // walled pack below sees the session form and drives it.
+  const wdCtx = context && context.workday;
+  if (walledPack && walledPack.id === 'workday' && wdCtx && wdCtx.tenant) {
+    const wlog = (m) => logLine('ok', m);
+    if (wdCtx.mode === 'prepare-account') {
+      setStatus(`Preparing your ${wdCtx.label} account page`);
+      const prep = await prepareAccountPage(wdCtx, { log: wlog });
+      if (prep.ok && prep.state === 'prepared') {
+        await send({ type: 'api-call', method: 'POST', path: `/workday/employers/${wdCtx.tenant}/prepared`, body: { email: wdCtx.email || '', label: wdCtx.label } });
+        watchAccountPage(wdCtx, { send, log: wlog });
+        const why = wdCtx.step === 'sign-in'
+          ? `Sign in at ${wdCtx.label} in Nexus Pulse: Chrome fills your saved password, then click Sign In`
+          : `Finish your ${wdCtx.label} account in Nexus Pulse: 3 clicks (Chrome's suggested password, I agree, Create Account)`;
+        report({
+          state: 'awaiting_input', lastError: why, parkReason: 'workday_account_prepared', applyRoute: 'external',
+          pendingQuestions: [{ question: why, fieldType: 'site_gate', reason: 'workday_account' }],
+          transcriptAppend: { kind: 'recovery', note: `workday: ${wdCtx.step || 'create'} page prepared (email only); waiting on Pierre` },
+        });
+        S.running = false;
+        hideOverlay(0);
+        return { ok: true, state: 'awaiting_input', steps: 0, lastError: why, parkReason: 'workday_account_prepared', routeState: 'external', keepTabForHuman: true };
+      }
+      if (prep.ok && prep.state === 'verify') {
+        await send({ type: 'api-call', method: 'POST', path: `/workday/employers/${wdCtx.tenant}/verify`, body: {} });
+      } else if (!prep.ok) {
+        logLine('warn', `workday: could not prepare the account page - ${prep.why}`);
+        await send({ type: 'api-call', method: 'POST', path: `/workday/employers/${wdCtx.tenant}/prepare-failed`, body: { why: prep.why } });
+      }
+    } else if (wdCtx.mode === 'apply') {
+      const open = await openSignedInApplication({ log: wlog });
+      if (!open.ok && open.state === 'signed-out') {
+        await send({ type: 'api-call', method: 'POST', path: `/workday/employers/${wdCtx.tenant}/signed-out`, body: {} });
+      }
+    }
+  }
   if (walledPack) {
     const mustPark = typeof walledPack.shouldPark === 'function'
       ? (() => { try { return walledPack.shouldPark(); } catch { return true; } })()
