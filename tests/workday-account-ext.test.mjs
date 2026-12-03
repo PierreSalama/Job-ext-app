@@ -157,3 +157,25 @@ test('resumeIfPending carries on after a reload, and ignores a stale note', () =
   assert.equal(wa.resumeIfPending({ send: async () => {} }), null);
   assert.equal(sessionStorage.getItem(wa.SESSION_KEY), null);
 });
+
+// Measured 3 Dec 2026 on a live signed-OUT bmo.wd3 posting: every public page carries the header
+// utility bar (utilityMenuButton + utilityButtonSignIn). The menu button alone made the job page read as
+// 'signed-in', so prepareAccountPage returned at once and the executor parked the old way.
+test('a real signed-out header (utilityMenuButton + Sign In) is NOT signed in, and the walk still prepares', async () => {
+  const bar = el('div', { 'data-automation-id': 'utilityButtonBar' });
+  bar.appendChild(el('button', { 'data-automation-id': 'utilityMenuButton' }));
+  bar.appendChild(el('button', { 'data-automation-id': 'utilityButtonSignIn' }, 'Sign In'));
+  doc.body.insertBefore(bar, doc.getElementById('root'));
+  try {
+    reset(); show('job');
+    assert.equal(wa.accountPageState(doc), 'job');
+    show('choice'); assert.equal(wa.accountPageState(doc), 'apply-choice');
+    show('job');
+    const r = await wa.prepareAccountPage({ step: 'create', email: 'pierre@example.com' }, { root: doc, timeoutMs: 5000, clickPause: 60 });
+    assert.deepEqual(r, { ok: true, state: 'prepared' });
+    assert.equal(q('email').value, 'pierre@example.com');
+    assert.deepEqual(touch, { password: 0, terms: 0, create: 0, signIn: 0 });
+    // A real application form still reads signed-in even with the header bar present.
+    show('app'); assert.equal(wa.accountPageState(doc), 'signed-in');
+  } finally { bar.remove(); }
+});

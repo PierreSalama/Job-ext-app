@@ -21,7 +21,11 @@ export const TITLE_PREFIX = 'JAT account: ';
 export const SESSION_KEY = 'jat11.wdAccount';
 const WATCH_MAX_MS = 2 * 3600e3;        // a watcher never outlives two hours (PC-health rule: bounded work)
 
-const SIGNED_IN_IDS = ['accountSettingsButton', 'utilityButtonAccountSettings', 'utilityMenuButton', 'candidateHomeLink', 'signOutLink'];
+// NOT 'utilityMenuButton': measured 3 Dec 2026 on a live, signed-OUT bmo.wd3 posting, that menu button is on
+// every public page (next to 'utilityButtonSignIn'), so it read the job page as signed in and the prepare
+// step quit silently. 'utilityButtonSignIn' on the page means signed out, whatever else is there.
+const SIGNED_IN_IDS = ['accountSettingsButton', 'utilityButtonAccountSettings', 'candidateHomeLink', 'signOutLink'];
+const SIGNED_OUT_IDS = ['utilityButtonSignIn'];
 const SESSION_FORM_IDS = ['formField-firstName', 'legalNameSection_firstName', 'quickApplyTitle', 'applyFlowMyInfoPage', 'contactInformationPage'];
 const VERIFY_RX = /\b(verify your (email|account)|verification (email|link|code)|check your (email|inbox)|we('ve| have) sent (you )?an? (email|verification))/i;
 
@@ -46,7 +50,8 @@ export function accountPageState(root = document) {
   if (!createForm && !signInForm && VERIFY_RX.test(body)) return 'verify';
   if (createForm) return 'create-account';
   if (signInForm) return 'sign-in';
-  if (anyId(SESSION_FORM_IDS, root) || anyId(SIGNED_IN_IDS, root)) {
+  const signedOut = !!anyId(SIGNED_OUT_IDS, root);
+  if (anyId(SESSION_FORM_IDS, root) || (!signedOut && anyId(SIGNED_IN_IDS, root))) {
     const wall = byId('createAccountLink', root) || byId('signInLink', root) || qs('input[type="password"]', root);
     if (!wall) return 'signed-in';
   }
