@@ -251,7 +251,16 @@ function employerCards(rows, settings, nowMs = Date.now()) {
   }).sort((a, b) => b.jobs - a.jobs);
 }
 
+// The account email for the Create Account page. Pierre's profile keeps it at data.email (the
+// profile row is {id, name, data: {...}}); older shapes had it at the top. Never a password.
+function profileEmail(profile) {
+  const p = profile || {};
+  const v = String((p.data && p.data.email) || p.email || '').trim();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) ? v : '';
+}
+
 module.exports = {
+  profileEmail,
   STATES,
   PREPARED_STALE_HOURS,
   PREPARE_INFLIGHT_MINUTES,

@@ -1557,7 +1557,12 @@ export async function run(task, context, helpers) {
   // fill ONLY the email, rename the tab for Nexus Pulse and park; he does the 3 clicks there. Never a
   // password, the terms box or the Create button. apply: open the signed-in application so the
   // walled pack below sees the session form and drives it.
-  const wdCtx = context && context.workday;
+  // The email comes from the server; an older app sent it empty (it read profile.email, but the profile
+  // keeps it at data.email), so fall back to the profile the run already carries.
+  const wdRaw = context && context.workday;
+  const wdCtx = wdRaw && !wdRaw.email && wdRaw.mode === 'prepare-account'
+    ? { ...wdRaw, email: String((context.profile && ((context.profile.data && context.profile.data.email) || context.profile.email)) || '').trim() }
+    : wdRaw;
   if (walledPack && walledPack.id === 'workday' && wdCtx && wdCtx.tenant) {
     const wlog = (m) => logLine('ok', m);
     if (wdCtx.mode === 'prepare-account') {

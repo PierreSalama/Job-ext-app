@@ -98,6 +98,13 @@ test('a failed prepare clears the in-flight mark and counts, without changing th
   assert.equal(g.decide({ jobUrl: LEDCOR }, s, NOW + 2 * 60e3).action, 'prepare-account');
 });
 
+test('profileEmail reads data.email (Pierre\'s profile shape), then the old top-level email, never junk', () => {
+  assert.equal(g.profileEmail({ id: 'p', data: { email: ' pierre@example.com ' } }), 'pierre@example.com');
+  assert.equal(g.profileEmail({ email: 'old@example.com' }), 'old@example.com');
+  assert.equal(g.profileEmail({ data: { email: 'not-an-email' } }), '');
+  assert.equal(g.profileEmail(null), '');
+});
+
 test('preparedPatch: refused without an OK, refuses a bad email, and never downgrades signed_in', () => {
   assert.equal(g.preparedPatch({}, 'ledcor', { email: 'p@example.com' }).ok, false);
   assert.equal(g.preparedPatch(standing(), 'ledcor', { email: 'not-an-email' }).ok, false);

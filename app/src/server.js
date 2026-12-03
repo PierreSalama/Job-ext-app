@@ -1183,7 +1183,7 @@ async function queueNext(force = false, skipHosts = null) {
       // Never the password, the terms box or the Create button: those are Pierre's 3 clicks.
       workday: wdSel ? {
         mode: wdSel.action, step: wdSel.step || null, tenant: wdSel.tenant, label: wdSel.label,
-        email: wdSel.action === 'prepare-account' ? String((profile && profile.email) || '').trim() : '',
+        email: wdSel.action === 'prepare-account' ? workdayGate.profileEmail(profile) : '',
       } : null,
       bringToFront: !!s.bringToFrontToHydrate,   // SW focuses the apply window so an occluded page isn't throttled
       frontToHydrate: s.frontToHydrate !== false,  // reactive front-until-hydrated when the apply tab reports itself occluded (default ON)
