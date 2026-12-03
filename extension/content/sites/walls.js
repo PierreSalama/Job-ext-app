@@ -56,7 +56,11 @@ const workday = {
       const sessionForm =
         qs('[data-automation-id="formField-firstName"]') ||
         qs('[data-automation-id="legalNameSection_firstName"]') ||
-        qs('[data-automation-id="quickApplyTitle"]');
+        qs('[data-automation-id="quickApplyTitle"]') ||
+        // Guest apply (no account needed), measured 3 Dec 2026 on AtkinsRealis (slihrms.wd3): Apply Manually
+        // opens the "My Information" step signed out, with these ids and no sign-in or password field.
+        qs('[data-automation-id="applyFlowMyInfoPage"]') ||
+        qs('[data-automation-id="formField-legalName--firstName"]');
       return !!sessionForm;
     } catch {
       return false;
@@ -71,10 +75,11 @@ const workday = {
   isSubmitHint(txt, el) {
     if (/^(submit|soumettre)$/i.test(compactText(txt))) return true;
     const auto = el?.getAttribute?.('data-automation-id') || '';
-    return /bottom-navigation-(next|submit)-button/.test(auto) && /submit/i.test(txt);
+    return /bottom-navigation-(next|submit)-button|pageFooter(Next|Submit)Button/.test(auto) && /submit/i.test(txt);
   },
 
-  stepAdvanceSelector: '[data-automation-id="bottom-navigation-next-button"]',
+  // pageFooterNextButton: the current Workday apply flow (guest and signed in), measured 3 Dec 2026.
+  stepAdvanceSelector: '[data-automation-id="bottom-navigation-next-button"], [data-automation-id="pageFooterNextButton"]',
   fileInputSelector: '[data-automation-id="file-upload-input-ref"]',
 };
 
