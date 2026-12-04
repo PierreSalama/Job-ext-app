@@ -5186,6 +5186,30 @@ function queueRetryParked() {
       // After MAX_PARK_RESCUES the task STAYS parked, which is the honest outcome: it surfaces in
       // the needs-you queue for a human instead of silently consuming the account's daily budget.
       if ((Number(t.rescueCount) || 0) >= MAX_PARK_RESCUES) continue;
+      // AN ANSWER THE EXECUTOR ALREADY HAD IS NOT A REASON TO TRY AGAIN.
+      //
+      // Live on Server-PC 2026-12-04: an Indeed job (Medfar) parked on "How many years of
+      // experience do you have with C#?" (asked in French and English). Memory "answered" it, so
+      // this rescue requeued it. The executor could not use that answer, parked on the same
+      // question, and was rescued again. Every lap took one of Indeed's 3 slots an hour while
+      // fresh, answerable jobs waited behind it.
+      //
+      // So after the first rescue, a task goes back in line only when every question it parked on
+      // has an answer saved AFTER that park: Pierre answered it, or memory learned it since. An
+      // answer that was already there when it parked has been tried and did not help. Indeed jobs
+      // need the new answer even the first time, because Indeed slots are the scarce budget.
+      // Without a newer answer the task stays parked, in the needs-you queue, for Pierre.
+      const firstRescue = (Number(t.rescueCount) || 0) === 0;
+      const scarce = srcByJob[t.jobId] === 'indeed';
+      if (!firstRescue || scarce) {
+        const parkedAt = Date.parse(t.updatedAt || '') || 0;
+        const answeredAt = (q) => {
+          const hit = profileFieldLookup(pid, q.question, cache) || qaLookup(pid, q.question, cache);
+          return Date.parse((hit && (hit.updatedAt || hit.updated_at || hit.createdAt || hit.created_at)) || '') || 0;
+        };
+        const real = pend.filter((q) => q && q.question && !isJunkQuestionText(q.question));
+        if (real.length && !real.every((q) => answeredAt(q) > parkedAt)) continue;
+      }
       run(
         "UPDATE auto_apply_tasks SET state = 'queued', park_reason = NULL, pending_questions = NULL, rescue_count = rescue_count + 1, updated_at = ? WHERE id = ?",
         [now(), t.id],
