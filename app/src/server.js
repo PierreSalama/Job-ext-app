@@ -790,6 +790,14 @@ async function queueNext(force = false, skipHosts = null) {
   let easyApplyDeferred = false;
   let signedOutDeferred = false;
   let hostDeferred = false;
+  // Wall back-off + shared Indeed lock (7 Dec 2026): read once per call, they cannot change mid-loop.
+  let wallHolds = new Map();
+  try { wallHolds = db.wallHolds(); } catch { wallHolds = new Map(); }
+  const peerHoldCache = new Map();
+  const peerHoldFor = (fam) => {
+    if (!peerHoldCache.has(fam)) { let h = null; try { h = db.peerLeaseHold(fam, { windowMinutes: s.peerLockWindowMinutes }); } catch {} peerHoldCache.set(fam, h); }
+    return peerHoldCache.get(fam);
+  };
   let safetyDeferred = null;   // the first safety-governor refusal, kept so /queue/next can say WHY
   // Memoized per call: the loop below walks EVERY queued task (300+ on a full queue) but there are
   // only a handful of distinct platforms, and the answer cannot change mid-loop — nothing is
@@ -986,6 +994,17 @@ async function queueNext(force = false, skipHosts = null) {
     if (!force && skipHosts && skipHosts.size) {
       const host = registrableDomainOf(j.jobUrl);
       if (host && skipHosts.has(host)) { hostDeferred = true; passOver(t, j, `host ${host} is under the extension's bot-challenge breaker — not claimed`); continue; }
+    }
+    // WALL BACK-OFF: the same check came back with no lift in between, so the next try waits longer (db.wallStreakBump).
+    // SHARED LOCK: the other lane on this IP is on (or walled by) the same site right now.
+    if (!force) {
+      const fam = db.wallHostFamily(j.jobUrl || '');
+      if (fam) {
+        const hold = wallHolds.get(fam);
+        if (hold) { hostDeferred = true; passOver(t, j, `wall-backoff: ${fam} check unanswered ${hold.count}x in a row, next try after ${hold.until}`); continue; }
+        const peer = peerHoldFor(fam);
+        if (peer) { hostDeferred = true; passOver(t, j, `peer-lock: the other lane ${peer.why === 'peer-walled' ? 'is walled on' : 'is applying on'} ${fam}${peer.until ? ' until ' + peer.until : ''}`); continue; }
+      }
     }
     // PLATFORM SAFETY GOVERNOR — the per-account budget that covers applies AND discovery searches
     // under one ceiling (app/src/safety.js). Deliberately NOT `force`-bypassable: a manual "run now"
@@ -2568,8 +2587,23 @@ async function handle(req, res, parsed) {
     const body = await readJson(req).catch(() => ({}));
     const r = db.wallUp({ site: body.site, source: String(body.source || 'unknown').slice(0, 20) });
     if (!r.ok) return sendJson(res, 400, r);
-    log.info(`wall up on ${r.host}${r.burstEnded ? ' - burst ended' : ''}`);
+    log.info(`wall up on ${r.host}${r.burstEnded ? ' - burst ended' : ''}; unanswered ${r.streak}x in a row`
+      + (r.backoffUntil ? `, ${r.host} jobs wait until ${r.backoffUntil}` : ''));
     return sendJson(res, 200, r);
+  }
+  // Shared Indeed lock (7 Dec 2026): the Server-PC relay posts the other lane's state for a site here.
+  if (req.method === 'POST' && pathname === '/auto-apply/peer-lease') {
+    const body = await readJson(req).catch(() => ({}));
+    const r = db.peerLeaseSet({ host: body.host, lastStartAt: body.lastStartAt, walled: body.walled, from: body.from });
+    if (!r.ok) return sendJson(res, 400, r);
+    return sendJson(res, 200, r);
+  }
+  // What holds this lane's sites right now: wall back-off streaks and the peer's lease.
+  if (req.method === 'GET' && pathname === '/auto-apply/wall-holds') {
+    const holds = [...db.wallHolds().values()];
+    const peers = db.peerLeases();
+    const peerHolds = Object.keys(peers).map((fam) => db.peerLeaseHold(fam)).filter(Boolean);
+    return sendJson(res, 200, { ok: true, holds, peers, peerHolds });
   }
   // What each lift bought: applications started and confirmed before the next wall.
   if (req.method === 'GET' && pathname === '/auto-apply/wall-lifts') {

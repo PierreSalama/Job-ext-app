@@ -561,6 +561,16 @@ function createDiscoveryService({ ingestJobs, broadcast = () => {}, runner = def
             return { source, status: 'skipped', reason: 'wall-burst' };
           }
         } catch { /* no burst info: search as usual */ }
+        // WALL BACK-OFF / SHARED LOCK (7 Dec 2026): a search page is the same check as an apply page, so searches on a
+        // held site wait too (an unanswered check, or the other lane on this IP is on that site right now).
+        try {
+          const src = String(source).toLowerCase();
+          for (const [fam, h] of db.wallHolds()) {
+            if (fam.split('.')[0] === src) { log.info(`skip ${source} search - wall back-off (${h.count}x unanswered) until ${h.until}`); return { source, status: 'skipped', reason: 'wall-backoff' }; }
+          }
+          const ph = db.peerLeaseHold(`${src}.com`);
+          if (ph) { log.info(`skip ${source} search - peer lock (${ph.why})`); return { source, status: 'skipped', reason: 'peer-lock' }; }
+        } catch { /* no hold info: search as usual */ }
         const gate = safety.decideTouch({
           safety: aa.safety,
           platform: source,

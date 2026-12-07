@@ -4708,6 +4708,7 @@ function wallLifted({ site, limit = 300, source = 'unknown', waitedS = null, cli
     kvSet('wallBurst', { host: fam, until: burstUntil, liftId: id, at: t });
   }
   if (src === 'botview') kvSet('humanRelaySeenAt', t);
+  wallStreakClear(fam);   // a real lift ends the back-off at once
   const num = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Math.round(Number(v)));
   run(`INSERT INTO wall_lifts (id, host, source, at, waited_s, clicks, requeued, pulled, burst_until)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [id, fam, src, t, num(waitedS), num(clicks), piled.length, deferred.length, burstUntil]);
@@ -4725,7 +4726,8 @@ function wallUp({ site, source = 'unknown' } = {}) {
   let burstEnded = false;
   if (b && b.host === fam && b.until && Date.parse(b.until) > Date.now()) { kvSet('wallBurst', { ...b, until: t, endedBy: 'wall-up' }); burstEnded = true; }
   if (String(source) === 'botview') kvSet('humanRelaySeenAt', t);
-  return { ok: true, host: fam, closedLift: open ? open.id : null, burstEnded };
+  const streak = wallStreakBump(fam);
+  return { ok: true, host: fam, closedLift: open ? open.id : null, burstEnded, streak: streak.count, backoffUntil: streak.until };
 }
 
 // The burst running now, or null.
@@ -4744,6 +4746,73 @@ function wallBurstTaskIds() {
                      WHERE t.state = 'queued' AND ${h.sql}`, h.args);
   return { burst: b, ids: new Set(rows.map((r) => r.id)) };
 }
+
+// WALL BACK-OFF (Pierre's slip, 7 Dec 2026). Dad's applier met the same unpassed Indeed check 47 times in a day: the
+// extension's breaker lets go after ~30 min, the next job opens the check again, waits ~12 min, times out, and the
+// breaker re-arms - around the clock, with nobody there to tick it. Each wall-up that arrives with no lift since the
+// last one makes the next try wait longer (on top of the breaker): 1st wall 0, 2nd 60 min, 3rd 120, 4th 240, then 360.
+// A real lift (/auto-apply/wall-lifted) clears it at once. Wall-ups less than WALL_STREAK_DEDUPE_MIN apart are the
+// same check seen twice (two tabs, a re-detect) and do not count again. Never touches the check itself.
+const WALL_BACKOFF_STEPS_MIN = [0, 60, 120, 240, 360];
+const WALL_STREAK_DEDUPE_MIN = 10;
+function wallBackoffMinutes(count) {
+  const n = Math.max(1, Math.floor(Number(count) || 1));
+  return WALL_BACKOFF_STEPS_MIN[Math.min(n, WALL_BACKOFF_STEPS_MIN.length) - 1];
+}
+function wallStreakBump(fam, nowMs = Date.now()) {
+  const all0 = kvGet('wallStreak') || {};
+  const cur = all0[fam] || null;
+  const dupe = cur && cur.lastAt && nowMs - Date.parse(cur.lastAt) < WALL_STREAK_DEDUPE_MIN * 60e3;
+  const count = dupe ? cur.count : (cur ? cur.count : 0) + 1;
+  const mins = wallBackoffMinutes(count);
+  const until = mins > 0 ? new Date(nowMs + mins * 60e3).toISOString() : null;
+  const next = { host: fam, count, firstAt: cur ? cur.firstAt : new Date(nowMs).toISOString(),
+    lastAt: dupe ? cur.lastAt : new Date(nowMs).toISOString(), until: dupe ? cur.until : until, minutes: dupe ? cur.minutes : mins };
+  kvSet('wallStreak', { ...all0, [fam]: next });
+  return next;
+}
+function wallStreakClear(fam) {
+  const all0 = kvGet('wallStreak') || {};
+  if (!all0[fam]) return false;
+  const { [fam]: _gone, ...rest } = all0;
+  kvSet('wallStreak', rest);
+  return true;
+}
+// host family -> { host, count, until, ... } for every back-off still holding now.
+function wallHolds(nowMs = Date.now()) {
+  const m = new Map();
+  const all0 = kvGet('wallStreak') || {};
+  for (const [fam, v] of Object.entries(all0)) if (v && v.until && Date.parse(v.until) > nowMs) m.set(fam, v);
+  return m;
+}
+
+// SHARED INDEED LOCK (same slip). Pierre's and Dad's appliers leave the house through ONE public IP, so two lanes
+// opening Indeed at once (or one opening it while the other is walled) is what Cloudflare scores. A relay on
+// Server-PC posts Pierre's Indeed state here (/auto-apply/peer-lease); this lane then holds its own Indeed work while
+// the peer started an Indeed job in the last windowMinutes or is walled. A lease older than PEER_LEASE_STALE_MIN is
+// ignored (the relay died: work as before), and an instance that never got a lease is unaffected.
+const PEER_LEASE_STALE_MIN = 10;
+const PEER_LEASE_WINDOW_MIN = 25;
+function peerLeaseSet({ host, lastStartAt = null, walled = false, from = 'peer' } = {}) {
+  const fam = wallHostFamily(host);
+  if (!fam) return { ok: false, error: 'host must be a host name like indeed.com' };
+  const ls = lastStartAt && Number.isFinite(Date.parse(lastStartAt)) ? new Date(Date.parse(lastStartAt)).toISOString() : null;
+  const v = { host: fam, lastStartAt: ls, walled: !!walled, from: String(from || 'peer').slice(0, 20), receivedAt: now() };
+  kvSet('peerLease', { ...(kvGet('peerLease') || {}), [fam]: v });
+  return { ok: true, ...v };
+}
+// The peer's hold on host family `fam` right now, or null.
+function peerLeaseHold(fam, { windowMinutes = PEER_LEASE_WINDOW_MIN, nowMs = Date.now() } = {}) {
+  const v = (kvGet('peerLease') || {})[fam];
+  if (!v || !v.receivedAt || nowMs - Date.parse(v.receivedAt) > PEER_LEASE_STALE_MIN * 60e3) return null;
+  if (v.walled) return { ...v, why: 'peer-walled', until: null };
+  if (v.lastStartAt) {
+    const until = Date.parse(v.lastStartAt) + Math.max(1, Number(windowMinutes) || PEER_LEASE_WINDOW_MIN) * 60e3;
+    if (until > nowMs) return { ...v, why: 'peer-active', until: new Date(until).toISOString() };
+  }
+  return null;
+}
+function peerLeases() { return kvGet('peerLease') || {}; }
 
 // BotView has talked to this instance lately, so a person can be reached about a bot check from the Nexus Pulse viewer.
 function humanRelayActive({ withinDays = 7 } = {}) {
@@ -7274,6 +7343,7 @@ module.exports = {
   aiPerformance,
   aiLogForJob,
   expireWalledTasks, retireUnanswerableParks, wallLifted, wallHostFamily, wallUp, wallBurst, wallBurstTaskIds, humanRelayActive, wallLiftStats,
+  wallBackoffMinutes, wallStreakBump, wallStreakClear, wallHolds, peerLeaseSet, peerLeaseHold, peerLeases,
   aiLog, aiLogList, aiUsage,
   aiRunCreate, aiStepAppend, aiRunFinish, aiRunLinkJob, aiRunsBackfillJobLinks,
   appDocAdd, appDocMarkSent, appDocsForJob, appDocGet, appDocsBackfill, aiRunGet, aiRunSteps, aiRunList,
