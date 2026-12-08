@@ -704,6 +704,20 @@ function registrableDomainOf(url) {
   } catch { return ''; }
 }
 
+// A browser-search fallback request that must not open a tab (8 Dec 2026, wall-quiet.js). Returns the deferral to
+// report, or null to let the governor decide. Browser search off for the platform: the request is retired. The site
+// is quiet after a bot check: it stays claimed and the 5-minute stale sweep puts it back for a later turn.
+function fallbackHold(request, s) {
+  const src = String((request && request.source) || '').toLowerCase();
+  if (!wallQuietLib.browserSearchAllowed(s && s.safety, src)) {
+    try { db.discoveryFallbackComplete(request.id, { ok: false, error: 'browser search is off for this platform on this node' }); } catch {}
+    return { ok: false, reason: 'browser-search-off', platform: src };
+  }
+  let wq = null;
+  try { wq = db.wallQuiet(src); } catch { wq = null; }
+  return wq && wq.quiet ? { ok: false, reason: 'wall-quiet', platform: src, until: wq.until, retryAfterMs: wq.retryAfterMs } : null;
+}
+
 async function queueNext(force = false, skipHosts = null) {
   // Free any pool slot held by a task stuck 'running'/'scheduled' (SW eviction / hung
   // tab) so a single stall can't freeze the whole pipeline — checked every dispatch tick.
@@ -2811,16 +2825,8 @@ async function handle(req, res, parsed) {
     // never counted anywhere. Put it under the same budget as everything else.
     if (request) {
       const s = db.getSettings().autoApply || {};
-      const fbSource = String(request.source || '').toLowerCase();
-      // Browser searches off for this platform: retire the request instead of opening a search tab.
-      if (!wallQuietLib.browserSearchAllowed(s.safety, fbSource)) {
-        try { db.discoveryFallbackComplete(request.id, { ok: false, error: 'browser search is off for this platform on this node' }); } catch {}
-        return sendJson(res, 200, { ok: true, request: null, deferred: { ok: false, reason: 'browser-search-off', platform: fbSource } });
-      }
-      // Quiet after a bot check: leave it claimed; the 5-minute stale sweep puts it back for a later turn.
-      let wq = null;
-      try { wq = db.wallQuiet(fbSource); } catch { wq = null; }
-      if (wq && wq.quiet) return sendJson(res, 200, { ok: true, request: null, deferred: { ok: false, reason: 'wall-quiet', platform: fbSource, until: wq.until, retryAfterMs: wq.retryAfterMs } });
+      const held = fallbackHold(request, s);   // browser search off here, or the site is quiet after a bot check
+      if (held) return sendJson(res, 200, { ok: true, request: null, deferred: held });
       const gate = safety.decideTouch({
         safety: s.safety,
         platform: String(request.source || '').toLowerCase(),
