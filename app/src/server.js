@@ -2573,6 +2573,25 @@ async function handle(req, res, parsed) {
     broadcast('queue.updated', { action: 'signed-in' });
     return sendJson(res, 200, { ok: true, ...db.signedOutStatus() });
   }
+  // SIGNED IN AGAIN (8 Dec 2026). Proof that the applier browser is signed in to LinkedIn: the extension posts this when a
+  // LinkedIn search page it opened carries the signed-in global nav (BotView can post it too once Pierre finishes a
+  // sign-in from the viewer). Releases the signed-out latch, which otherwise waits for a LinkedIn success that the latch
+  // itself prevents. Only `site: 'linkedin'` + `state: 'signed-in'` counts, and only for a page seen after the latch.
+  if (req.method === 'POST' && pathname === '/auto-apply/signed-in') {
+    const body = await readJson(req);
+    if (String(body.site || '').toLowerCase() !== 'linkedin' || body.state !== 'signed-in') {
+      return sendJson(res, 400, { ok: false, error: 'only site linkedin with state signed-in is accepted' });
+    }
+    const wasSignedOut = db.isSignedOut();
+    const r = db.noteLinkedInSignedIn({ seenAt: body.seenAt, source: body.source, evidence: body.evidence });
+    if (r.cleared) {
+      log.info(`LinkedIn signed-out latch released: signed-in page seen (${String(body.source || 'unknown').slice(0, 30)}, ${String(body.evidence || '').slice(0, 40)})`);
+      broadcast('queue.updated', { action: 'signed-in' });
+    } else if (wasSignedOut) {
+      log.info(`LinkedIn signed-in report ignored: ${r.reason}`);
+    }
+    return sendJson(res, 200, { ok: true, ...r });
+  }
   // BOT CHECK ANSWERED (Pierre, 30 Nov 2026). BotView watches the applier Chrome; when the "Verify you are human" page
   // Pierre ticked himself (from the Nexus Pulse viewer) turns back into the real page, it posts here. The jobs that wall
   // held go back in the queue now, and the extension is told to forget its walls so it does not sit out the breaker.

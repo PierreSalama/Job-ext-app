@@ -132,6 +132,32 @@ function scrapeGlassdoor(max) {
   return out;
 }
 
+// SIGNED-IN EVIDENCE (8 Dec 2026). The app's signed-out latch can only clear on a LinkedIn success, and it blocks every
+// LinkedIn task, so after a sign-out it needed proof from somewhere else that the browser is signed in again. The
+// search page this lane already opens is that proof. Stricter than the executor's signed-out check on purpose: a false
+// "signed in" releases LinkedIn work, so it needs the signed-in global nav (the nav element, or both its "My Network"
+// and "Messaging" labels) AND no sign-in affordance at all. Anything else is "unknown", never "signed-in".
+export function linkedInSessionState({ host = '', hasNavEl = false, hasPassword = false, text = '' } = {}) {
+  if (!/(^|\.)linkedin\.com$/i.test(host)) return 'unknown';
+  const t = String(text || '');
+  const signInAffordance = hasPassword || /sign in with email/i.test(t) || /new to linkedin/i.test(t)
+    || (/\bjoin now\b/i.test(t) && /\bsign in\b/i.test(t));
+  const navLabels = /\bMy Network\b/i.test(t) && /\bMessaging\b/i.test(t);
+  if ((hasNavEl || navLabels) && !signInAffordance) return 'signed-in';
+  if (signInAffordance && !hasNavEl && !navLabels) return 'signed-out';
+  return 'unknown';
+}
+function linkedInSession() {
+  try {
+    return linkedInSessionState({
+      host: location.hostname,
+      hasNavEl: !!document.querySelector('#global-nav, nav.global-nav, .global-nav__me'),
+      hasPassword: !!document.querySelector('input[type="password"]'),
+      text: (document.body?.innerText || '').slice(0, 6000),
+    });
+  } catch { return 'unknown'; }
+}
+
 // Entry — wait for the list, scroll to load lazily, then scrape one page.
 // Returns { ok, source, jobs, found (raw cards seen), note }.
 export async function run({ source, max = 8, easyApplyOnly = true } = {}) {
@@ -160,7 +186,8 @@ export async function run({ source, max = 8, easyApplyOnly = true } = {}) {
     }
     const jobs = (isLinkedIn ? scrapeLinkedIn(max, easyApplyOnly) : (isGlassdoor ? scrapeGlassdoor(max) : scrapeIndeed(max, easyApplyOnly))).slice(0, max);
     const note = jobs.length ? '' : (pageNote() || (found ? `saw ${found} card(s) but couldn't read any (selectors may need tuning)` : 'no job cards rendered on the page'));
-    return { ok: true, source: source || host, jobs, found, note };
+    const session = isLinkedIn ? linkedInSession() : undefined;
+    return { ok: true, source: source || host, jobs, found, note, ...(session ? { session, sessionSeenAt: Date.now() } : {}) };
   } catch (e) {
     return { ok: false, error: String(e?.message || e), jobs: [], found: 0, note: 'discovery crashed: ' + String(e?.message || e) };
   }

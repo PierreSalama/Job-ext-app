@@ -2584,6 +2584,11 @@ async function discoverTick(force = false) {
       resp = { ok: false, error: String(e?.message || e), jobs: [], found: 0, note: 'could not reach the search page (content script not ready?)' };
     }
     const jobs = (resp && resp.jobs) || [];
+    // SIGNED-IN EVIDENCE (8 Dec 2026): a LinkedIn search page showing the signed-in nav releases the app's signed-out
+    // latch, which can no longer clear itself while it blocks every LinkedIn task. Sent only for 'signed-in'.
+    if (board === 'linkedin' && resp && resp.session === 'signed-in') {
+      await api.call('POST', '/auto-apply/signed-in', { site: 'linkedin', state: 'signed-in', source: 'extension-discovery', evidence: 'global-nav on search page', seenAt: resp.sessionSeenAt }, 6000).catch(() => null);
+    }
     if (jobs.length) {
       const r3 = await api.call('POST', '/queue/discover', { source: board, jobs }, 15000);
       enqueued = r3?.enqueued ?? 0;

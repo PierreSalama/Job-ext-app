@@ -5661,6 +5661,27 @@ function clearSignedOut() {
   kvSet('linkedInSignedOutAt', 0);
   kvSet('linkedInSignedOutReason', '');
 }
+// SIGNED-IN EVIDENCE (8 Dec 2026). The latch above clears itself only when a LinkedIn task succeeds, but while it is
+// set no LinkedIn task is dispatched, so on its own it can never clear: Dad's lane sat latched for a day (set 7 Dec
+// 20:21Z) although Pierre signed back in from the BotView viewer at 18:01Z on 8 Dec. Positive evidence that the browser
+// is signed in, meaning the signed-in global nav seen on a real LinkedIn page, now releases it. The page must have
+// been seen AFTER the latch was set, so a scan that loaded before a sign-out cannot undo that sign-out.
+function withLatch(r) {
+  const st = signedOutStatus();
+  return { ...st, latchReason: st.reason, ...r };
+}
+function noteLinkedInSignedIn({ seenAt, source = '', evidence = '' } = {}) {
+  const at = Number(kvGet('linkedInSignedOutAt')) || 0;
+  const seen = Number(seenAt) || 0;
+  const now = Date.now();
+  if (!seen || seen > now + 5 * 60000) return withLatch({ cleared: false, reason: 'bad-seen-at' });
+  kvSet('linkedInSignedInSeenAt', seen);
+  kvSet('linkedInSignedInSeenBy', `${String(source).slice(0, 40)}:${String(evidence).slice(0, 60)}`);
+  if (!at) return withLatch({ cleared: false, reason: 'not-signed-out' });
+  if (seen < at) return withLatch({ cleared: false, reason: 'evidence-older-than-sign-out' });
+  clearSignedOut();
+  return withLatch({ cleared: true, reason: 'signed-in-page-seen' });
+}
 function isSignedOut() {
   return (Number(kvGet('linkedInSignedOutAt')) || 0) > 0;
 }
@@ -7298,7 +7319,7 @@ module.exports = {
   recordPlatformTouch, downgradePlatformTouch, downgradeLatestPlatformTouch, platformTouchCounts, lastPlatformTouchAt, lastPlatformApplyAt, prunePlatformTouches,
   triageRecord, triageUnreviewed, triagePendingEscalations, triageCoverage,
   applyTriageVerdicts, triageOrphans, selfEmailAddresses,
-  setSignedOut, clearSignedOut, isSignedOut, signedOutStatus, signedOutEligible,
+  setSignedOut, clearSignedOut, noteLinkedInSignedIn, isSignedOut, signedOutStatus, signedOutEligible,
   aiPerformance,
   aiLogForJob,
   expireWalledTasks, retireUnanswerableParks, wallLifted, wallHostFamily, wallUp, wallQuiet, platformClaimsInFlight, wallBurst, wallBurstTaskIds, humanRelayActive, wallLiftStats,
