@@ -16,6 +16,7 @@ const fs = require('fs');
 const path = require('path');
 const db = require('./db');
 const safety = require('./safety');
+const wallQuietLib = require('./wall-quiet');   // 8 Dec 2026: walled sites go quiet; claims count as touches
 const workdayGate = require('./workday-gate');
 const { isNonAttemptSkip, isWallOnlyAttempt } = require('./apply-outcome');
 const watchlist = require('./watchlist');
@@ -797,14 +798,24 @@ async function queueNext(force = false, skipHosts = null) {
   const safetyCache = new Map();
   const safetyGateFor = (platform) => {
     if (!safetyCache.has(platform)) {
+      // Hand-outs not yet charged (their tab has not reported 'running') count as touches at hand-out time, so two
+      // claims a second apart can no longer both pass the gap and the hourly budget (wall-quiet.js withClaimsInFlight).
+      let inflight = null;
+      try { inflight = db.platformClaimsInFlight(platform); } catch { inflight = null; }
+      const adj = wallQuietLib.withClaimsInFlight({
+        counts: db.platformTouchCounts(platform),
+        lastTouchAt: db.lastPlatformTouchAt(platform, 'apply'),   // includes refunded page views — spacing
+        lastApplyAt: db.lastPlatformApplyAt(platform),            // real applications only — pacing
+        inflight,
+      });
       safetyCache.set(platform, safety.decideTouch({
         safety: s.safety,
         platform,
         kind: 'apply',
         requireConfig: true,
-        counts: db.platformTouchCounts(platform),
-        lastTouchAt: db.lastPlatformTouchAt(platform, 'apply'),   // includes refunded page views — spacing
-        lastApplyAt: db.lastPlatformApplyAt(platform),            // real applications only — pacing
+        counts: adj.counts,
+        lastTouchAt: adj.lastTouchAt,
+        lastApplyAt: adj.lastApplyAt,
       }));
     }
     return safetyCache.get(platform);
@@ -974,6 +985,14 @@ async function queueNext(force = false, skipHosts = null) {
     // draining the Indeed queue from 60 to 16. A transient wall must never permanently discard a
     // job. Normal queued tasks carry a past scheduled_at, so this is a no-op for them.
     if (!force && t.scheduledAt && Date.parse(t.scheduledAt) > Date.now()) { hostDeferred = true; passOver(t, j, `scheduled-later: not due until ${t.scheduledAt}`); continue; }
+    // WALL QUIET (8 Dec 2026, wall-quiet.js): BotView reported a bot check on this job's site, so no new page is
+    // opened there until the quiet runs out or a person lifts the check. A manual "run now" (force) still goes: it is
+    // a person's deliberate choice, not the automatic traffic that kept re-raising the check.
+    if (!force) {
+      let wq = null;
+      try { wq = db.wallQuiet(j.jobUrl); } catch { wq = null; }
+      if (wq && wq.quiet) { hostDeferred = true; passOver(t, j, `wall-quiet: ${wq.host} showed a bot check, no new page there until ${wq.until}`); continue; }
+    }
     // NEVER HAND OUT A JOB FOR A HOST THE BREAKER IS ALREADY HOLDING DOWN.
     // The extension's circuit breaker lives in the SW, so the server used to dispatch walled jobs
     // blindly: the pump did GET /queue/next (which CLAIMS the task, marking it 'scheduled'), then
@@ -2768,6 +2787,14 @@ async function handle(req, res, parsed) {
   if (req.method === 'GET' && pathname === '/auto-apply/search-permit') {
     const source = String(parsed.searchParams.get('source') || '').toLowerCase();
     const s = db.getSettings().autoApply || {};
+    // Browser searches switched off for this platform on this node (safety.platforms.<p>.browserSearch = false).
+    if (!wallQuietLib.browserSearchAllowed(s.safety, source)) {
+      return sendJson(res, 200, { ok: true, allowed: false, reason: 'browser-search-off', retryAfterMs: 24 * 3600e3 });
+    }
+    // The site is quiet after a bot check (wall-quiet.js): a search page would only re-serve the check.
+    let wq = null;
+    try { wq = db.wallQuiet(source); } catch { wq = null; }
+    if (wq && wq.quiet) return sendJson(res, 200, { ok: true, allowed: false, reason: 'wall-quiet', retryAfterMs: wq.retryAfterMs, until: wq.until });
     const gate = safety.decideTouch({
       safety: s.safety, platform: source, kind: 'search',
       counts: db.platformTouchCounts(source),
@@ -2784,6 +2811,16 @@ async function handle(req, res, parsed) {
     // never counted anywhere. Put it under the same budget as everything else.
     if (request) {
       const s = db.getSettings().autoApply || {};
+      const fbSource = String(request.source || '').toLowerCase();
+      // Browser searches off for this platform: retire the request instead of opening a search tab.
+      if (!wallQuietLib.browserSearchAllowed(s.safety, fbSource)) {
+        try { db.discoveryFallbackComplete(request.id, { ok: false, error: 'browser search is off for this platform on this node' }); } catch {}
+        return sendJson(res, 200, { ok: true, request: null, deferred: { ok: false, reason: 'browser-search-off', platform: fbSource } });
+      }
+      // Quiet after a bot check: leave it claimed; the 5-minute stale sweep puts it back for a later turn.
+      let wq = null;
+      try { wq = db.wallQuiet(fbSource); } catch { wq = null; }
+      if (wq && wq.quiet) return sendJson(res, 200, { ok: true, request: null, deferred: { ok: false, reason: 'wall-quiet', platform: fbSource, until: wq.until, retryAfterMs: wq.retryAfterMs } });
       const gate = safety.decideTouch({
         safety: s.safety,
         platform: String(request.source || '').toLowerCase(),

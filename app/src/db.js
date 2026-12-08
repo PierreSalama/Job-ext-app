@@ -24,6 +24,7 @@ const { DEFAULTS } = require('./config');
 const { scope } = require('./logger');
 const { score: fitScore } = require('./fit');   // P7: deterministic fit baseline for rankJob
 const answerShape = require('./answer-shape');  // recall gates: same-company + sane answer shape
+const wallQuietLib = require('./wall-quiet');    // 8 Dec 2026: a walled site goes quiet, claims count as touches
 
 const log = scope('db');
 
@@ -4678,7 +4679,7 @@ const wallHostSql = (fam) => ({
   args: [`%://${fam}/%`, `%.${fam}/%`],
 });
 
-function wallLifted({ site, limit = 300, source = 'unknown', waitedS = null, clicks = null, burstMinutes = WALL_BURST_MINUTES } = {}) {
+function wallLifted({ site, limit = 300, source = 'unknown', waitedS = null, clicks = null, burstMinutes = WALL_BURST_MINUTES, noBurst = null } = {}) {
   const fam = wallHostFamily(site);
   if (!fam) return { ok: false, error: 'site must be a host name like ca.indeed.com' };
   const t = now();
@@ -4702,7 +4703,13 @@ function wallLifted({ site, limit = 300, source = 'unknown', waitedS = null, cli
   const src = String(source || 'unknown').slice(0, 20);
   const id = `wl_${crypto.randomUUID()}`;
   let burstUntil = null;
-  if (WALL_LIFT_SOURCES_THAT_BURST.has(src)) {
+  // A lift ends that site's quiet at once (wall-quiet.js): a person just cleared the check.
+  try { kvSet('wallsUp', wallQuietLib.noteWallLift(kvGet('wallsUp'), fam)); } catch { /* best effort */ }
+  // No burst on the sites in autoApply.noBurstHosts (default indeed.com): the burst after Pierre's 08:22 lift on 8 Dec
+  // put two Indeed applications out within two seconds and the check was back 3 minutes later.
+  let burstOn = noBurst === null ? true : !noBurst;
+  if (noBurst === null) { try { burstOn = wallQuietLib.burstAllowed(getSettings().autoApply || {}, fam); } catch { burstOn = true; } }
+  if (burstOn && WALL_LIFT_SOURCES_THAT_BURST.has(src)) {
     const mins = Math.max(1, Math.min(60, Number(burstMinutes) || WALL_BURST_MINUTES));
     burstUntil = new Date(Date.now() + mins * 60e3).toISOString();
     kvSet('wallBurst', { host: fam, until: burstUntil, liftId: id, at: t });
@@ -4725,7 +4732,28 @@ function wallUp({ site, source = 'unknown' } = {}) {
   let burstEnded = false;
   if (b && b.host === fam && b.until && Date.parse(b.until) > Date.now()) { kvSet('wallBurst', { ...b, until: t, endedBy: 'wall-up' }); burstEnded = true; }
   if (String(source) === 'botview') kvSet('humanRelaySeenAt', t);
+  // The site goes quiet (wall-quiet.js): no hand-outs, browser searches or JobSpy searches for it for a while.
+  try { kvSet('wallsUp', wallQuietLib.noteWallUp(kvGet('wallsUp'), fam, t)); } catch { /* best effort */ }
   return { ok: true, host: fam, closedLift: open ? open.id : null, burstEnded };
+}
+
+// Is this site (platform name, host or job URL) quiet after a bot check? { quiet, host, since, until, retryAfterMs }
+function wallQuiet(platformOrHost, { nowMs = Date.now() } = {}) {
+  let mins = wallQuietLib.DEFAULT_QUIET_MINUTES;
+  try { mins = wallQuietLib.quietMinutesFrom(getSettings().autoApply || {}); } catch { /* default */ }
+  return wallQuietLib.quietFor(kvGet('wallsUp'), platformOrHost, { nowMs, quietMinutes: mins });
+}
+
+// Hand-outs on a platform that are not yet charged to its budget (the charge lands when the tab reports 'running').
+// Only fresh ones: a claim the extension never picked up is reaped by reconcileStaleRunning and must not hold the
+// platform forever.
+function platformClaimsInFlight(platform, { withinMinutes = 20 } = {}) {
+  const p = String(platform || '').toLowerCase();
+  if (!p) return { count: 0, lastAt: null };
+  const cut = new Date(Date.now() - Math.max(1, Number(withinMinutes) || 20) * 60e3).toISOString();
+  const r = get(`SELECT COUNT(*) AS n, MAX(t.updated_at) AS last FROM auto_apply_tasks t JOIN jobs j ON j.id = t.job_id
+                 WHERE t.state = 'scheduled' AND lower(coalesce(j.source, '')) = ? AND t.updated_at >= ?`, [p, cut]);
+  return { count: (r && Number(r.n)) || 0, lastAt: (r && r.last) || null };
 }
 
 // The burst running now, or null.
@@ -7273,7 +7301,7 @@ module.exports = {
   setSignedOut, clearSignedOut, isSignedOut, signedOutStatus, signedOutEligible,
   aiPerformance,
   aiLogForJob,
-  expireWalledTasks, retireUnanswerableParks, wallLifted, wallHostFamily, wallUp, wallBurst, wallBurstTaskIds, humanRelayActive, wallLiftStats,
+  expireWalledTasks, retireUnanswerableParks, wallLifted, wallHostFamily, wallUp, wallQuiet, platformClaimsInFlight, wallBurst, wallBurstTaskIds, humanRelayActive, wallLiftStats,
   aiLog, aiLogList, aiUsage,
   aiRunCreate, aiStepAppend, aiRunFinish, aiRunLinkJob, aiRunsBackfillJobLinks,
   appDocAdd, appDocMarkSent, appDocsForJob, appDocGet, appDocsBackfill, aiRunGet, aiRunSteps, aiRunList,

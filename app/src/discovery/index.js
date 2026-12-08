@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const db = require('../db');
 const safety = require('../safety');
+const wallQuietLib = require('../wall-quiet');   // 8 Dec 2026: walled sites go quiet; browser search per platform
 const volumeGates = require('../volume-gates');
 const extAts = require('../ext-ats');
 const { scope } = require('../logger');
@@ -263,7 +264,8 @@ function createDiscoveryService({ ingestJobs, broadcast = () => {}, runner = def
       //   • easyApplyOnly === true explicitly - an unset flag must NOT opt a user into extra traffic.
       try {
         const aaNow = db.getSettings().autoApply || {};
-        if (status === 'ok' && aaNow.easyApplyOnly === true && ['linkedin', 'indeed'].includes(source)) {
+        if (status === 'ok' && aaNow.easyApplyOnly === true && ['linkedin', 'indeed'].includes(source)
+            && wallQuietLib.browserSearchAllowed(aaNow.safety, source)) {
           db.discoveryFallbackQueue({
             batchId: batch.id, source, keyword, location,
             reason: 'easy-apply supply: jobspy cannot read the one-click-apply badge',
@@ -276,7 +278,9 @@ function createDiscoveryService({ ingestJobs, broadcast = () => {}, runner = def
       if (stopped) return batch;
       const status = classifyProviderError(e?.message || e);
       const done = db.discoveryBatchComplete(batch.id, { status, error: text(e?.message || e), diagnostics: { engine: 'python-jobspy' } });
-      if (FALLBACK_STATUSES.has(status) && ['linkedin', 'indeed', 'glassdoor'].includes(source)) {
+      let browserOk = true;
+      try { browserOk = wallQuietLib.browserSearchAllowed((db.getSettings().autoApply || {}).safety, source); } catch { browserOk = true; }
+      if (FALLBACK_STATUSES.has(status) && browserOk && ['linkedin', 'indeed', 'glassdoor'].includes(source)) {
         db.discoveryFallbackQueue({ batchId: batch.id, source, keyword, location, reason: `${status}: ${done.error || ''}` });
       }
       broadcast('discovery.updated', { batch: done, fallbackQueued: FALLBACK_STATUSES.has(status) });
@@ -561,6 +565,15 @@ function createDiscoveryService({ ingestJobs, broadcast = () => {}, runner = def
             return { source, status: 'skipped', reason: 'wall-burst' };
           }
         } catch { /* no burst info: search as usual */ }
+        // WALL QUIET (8 Dec 2026, wall-quiet.js): BotView reported a bot check on this site. JobSpy searches from the
+        // same address wait out the quiet with everything else that touches the site.
+        try {
+          const wq = db.wallQuiet(source);
+          if (wq && wq.quiet) {
+            log.info(`skip ${source} search - ${wq.host} showed a bot check, quiet until ${wq.until}`);
+            return { source, status: 'skipped', reason: 'wall-quiet' };
+          }
+        } catch { /* no wall info: search as usual */ }
         const gate = safety.decideTouch({
           safety: aa.safety,
           platform: source,

@@ -62,6 +62,13 @@ test('a hand-out that did open a tab is still treated as a real attempt', () => 
 });
 
 // ---------------------------------------------------------------------------------------------- 2. the burst
+// Since 8 Dec 2026 Indeed is on autoApply.noBurstHosts by default (wall-quiet.test.mjs pins that). These tests pin the
+// burst MECHANISM, so they switch the list off.
+test('burst mechanism tests run with noBurstHosts switched off', () => {
+  db.patchSettings({ autoApply: { noBurstHosts: [] } });
+  assert.deepEqual(db.getSettings().autoApply.noBurstHosts, []);
+});
+
 test('a lift from BotView opens a burst for that site, logs the lift, and marks the relay as live', () => {
   clearBurst();
   const r = db.wallLifted({ site: 'ca.indeed.com', source: 'botview', waitedS: 95, clicks: 2 });
